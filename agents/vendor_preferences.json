@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "baseline_weights": {
+    "delivery": 1,
+    "price": 1,
+    "warranty": 1,
+    "proximity": 1,
+    "relationship": 1,
+    "spec_fit": 1
+  },
+  "minimum_decisions": 3,
+  "maximum_score_gap": 15,
+  "step_percentage_points": 1,
+  "maximum_shift_percentage_points": 5,
+  "vendor_facts": {},
+  "project_distances_km": {}
+}

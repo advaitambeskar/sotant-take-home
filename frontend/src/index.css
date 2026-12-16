@@ -1,0 +1,97 @@
+@import "tailwindcss";
+
+:root {
+  --background: #f4f7f6;
+  --foreground: #182925;
+  --card: #ffffff;
+  --primary: #195d4c;
+  --primary-foreground: #ffffff;
+  --secondary: #edf2ef;
+  --secondary-foreground: #314942;
+  --muted-foreground: #50645e;
+  --accent: #e2f0ea;
+  --accent-foreground: #194c3e;
+  --destructive: #a4263d;
+  --destructive-soft: #fbecef;
+  --success: #166039;
+  --success-soft: #e9f5ed;
+  --warning: #795015;
+  --warning-soft: #fff5df;
+  --border: #d9e4df;
+  --input: #81958c;
+  --ring: #2b7966;
+  --radius: 0.625rem;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-soft: var(--destructive-soft);
+  --color-success: var(--success);
+  --color-success-soft: var(--success-soft);
+  --color-warning: var(--warning);
+  --color-warning-soft: var(--warning-soft);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --radius-md: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+@layer base {
+  html {
+    scroll-padding-top: 4.5rem;
+  }
+
+  body {
+    @apply bg-background font-sans text-foreground antialiased;
+  }
+
+  :where(a, button, summary, select, main):focus-visible {
+    @apply outline-2 outline-offset-2 outline-ring;
+  }
+}
+
+@utility page-container {
+  @apply mx-auto w-full max-w-[1440px] px-4 sm:px-8;
+}
+
+@utility surface {
+  @apply rounded-xl border border-border bg-card shadow-xs;
+}
+
+@utility status-badge {
+  @apply inline-flex items-center gap-1.5 rounded-md bg-secondary px-2.5 py-1 text-xs leading-tight font-medium text-secondary-foreground;
+}
+
+@layer components {
+  .menu-content {
+    @apply z-40 min-w-40 rounded-md border border-border bg-card p-1 text-sm shadow-md;
+  }
+
+  .menu-item {
+    @apply cursor-default rounded-md px-2.5 py-2 outline-none data-highlighted:bg-accent data-disabled:opacity-50;
+  }
+
+  .section-nav {
+    @apply flex min-w-0 overflow-x-auto border-b border-border;
+  }
+
+  .section-link {
+    @apply inline-flex min-h-11 min-w-min items-center justify-center gap-2 border-b-2 border-transparent px-1 py-2 text-center text-xs leading-tight font-medium text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:-outline-offset-2 sm:px-4 sm:text-sm;
+  }
+
+  .section-link[aria-current],
+  .section-link[data-state="active"] {
+    @apply border-primary font-semibold text-primary;
+  }
+}

@@ -348,7 +348,9 @@ export default function ProjectOffers({ data, itemId, refresh }: {
       || Number(left.comparison.status === "superseded") - Number(right.comparison.status === "superseded")),
     [decision, revision?.[0]])
   const columns = useMemo(() => helper.columns([
-    helper.accessor("label", { header: "Comparison", meta: { rowHeader: true, cellClassName: "min-w-44 max-w-64" } }),
+    // Render the label node itself: the default cell stringifies values, turning requirement labels into "[object Object]".
+    helper.accessor("label", { header: "Comparison", cell: ({ row }) => row.original.label,
+      meta: { rowHeader: true, cellClassName: "min-w-44 max-w-64" } }),
     ...compared.map((offer) => {
       const highlight = offer.id === recommendedId ? "leading-offer" : undefined
       return helper.display({

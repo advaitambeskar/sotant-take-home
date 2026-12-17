@@ -64,13 +64,17 @@ def resolve(project: dict, item: dict) -> tuple[dict, dict]:
 
 
 def apply(db: Connection, project: dict, item: dict) -> dict:
+    from backend.project_negotiations import sync_item_limits  # imported late: negotiations import project modules
+
     values, sources = resolve(project, item)
-    return db.execute("""
+    updated = db.execute("""
         UPDATE project_items SET target_unit_price = %s, walk_away_unit_price = %s, target_currency = %s,
             need_by = %s, min_warranty_months = %s, targets_source = %s
         WHERE id = %s RETURNING *
     """, (values["target_unit_price"], values["walk_away_unit_price"], values["target_currency"], values["need_by"],
           values["min_warranty_months"], Jsonb(sources), item["id"])).fetchone()
+    sync_item_limits(db, item["id"])
+    return updated
 
 
 def record_spec(db: Connection, project: dict, item: dict, evidence: list[dict]) -> dict:

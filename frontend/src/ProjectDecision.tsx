@@ -197,6 +197,11 @@ export default function ProjectDecision({ decision, offers, projectId, refresh }
   const action = useProjectAction()
   const recommended = decision.recommendation
   const chosen = offers.find((offer) => offer.selected)
+  // Always show the approval action; explain why it's unavailable instead of hiding it.
+  const blocked = currentPersonaId() !== "procurement" ? "Only the procurement officer can approve vendors."
+    : !recommended ? "No eligible quote to approve yet."
+      : recommended.offer_id === chosen?.id ? "This vendor is already approved."
+        : undefined
   return (
     <section className="surface recommendation space-y-3 p-5 sm:p-6" aria-labelledby="decision-heading">
       <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-4">
@@ -215,19 +220,23 @@ export default function ProjectDecision({ decision, offers, projectId, refresh }
             Still under review · {decision.unresolved.join(", ")}
           </p>}
         </div>
-        {currentPersonaId() === "procurement" && recommended && recommended.offer_id !== chosen?.id && <Button size="lg"
-          className="h-auto min-h-[46px] max-w-full py-2 whitespace-normal wrap-anywhere"
-          disabled={action.busy} onClick={() => {
-            void action.run(async () => {
-              try {
-                await saveJson(projectRoot(projectId) + "/offers/" + recommended.offer_id + "/select", {
-                  decision_token: decision.token,
-                })
-              } finally {
-                await refresh()
-              }
-            })
-          }}>Approve vendor</Button>}
+        <div className="flex max-w-full flex-col items-start gap-1.5 sm:items-end">
+          <Button size="lg" className="h-auto min-h-[46px] max-w-full py-2 whitespace-normal wrap-anywhere"
+            aria-describedby={blocked ? "approve-vendor-reason" : undefined}
+            disabled={action.busy || Boolean(blocked)} onClick={() => {
+              if (!recommended) return
+              void action.run(async () => {
+                try {
+                  await saveJson(projectRoot(projectId) + "/offers/" + recommended.offer_id + "/select", {
+                    decision_token: decision.token,
+                  })
+                } finally {
+                  await refresh()
+                }
+              })
+            }}>Approve vendor</Button>
+          {blocked && <p id="approve-vendor-reason" className="text-sm text-muted-foreground">{blocked}</p>}
+        </div>
       </div>
       <div className="flex flex-wrap items-center gap-2 text-muted-foreground">
         {decision.revision_number == null ? <p>Approve a specification to start evaluating offers.</p>

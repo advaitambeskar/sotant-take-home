@@ -1,20 +1,10 @@
-import { ErrorNotice, Field, linkClass, selectClass, useProjectAction } from "@/components/ProjectControls"
+import { useState } from "react"
+import { ErrorNotice, Field, selectClass, useProjectAction } from "@/components/ProjectControls"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import {
-  dateLabel, documentUrl, projectRoot, saveJson, type Item, type Project, type TargetField, type TargetSource,
+  dateLabel, projectRoot, saveJson, type Item, type Project,
 } from "@/projectApi"
-
-const sourceLabels: Record<TargetSource, string> = {
-  officer: "Entered by procurement",
-  spec: "From the spec sheet",
-  project_default: "Project default",
-  derived: "Below walk-away by the target discount",
-}
-const evidenceField: Record<TargetField, string> = {
-  target_unit_price: "unit_budget", walk_away_unit_price: "unit_budget", need_by: "need_by",
-  min_warranty_months: "min_warranty_months",
-}
 
 const amount = (value: number | string | null, currency: string) => value === null ? null
   : currency + " " + Number(value).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
@@ -24,88 +14,77 @@ const optionalNumber = (value: FormDataEntryValue | null) => {
 }
 const optionalText = (value: FormDataEntryValue | null) => String(value ?? "").trim() || null
 
-/** What the negotiation aims for and may not cross, with where each value came from. */
+/** Budget and terms for an item, set once: every vendor negotiation for the item uses them. Vendors never see them.
+ * Opens as a short form, pre-filled from the spec sheet, until a budget is set. */
 export function ItemTargets({ item, projectId, refresh }: { item: Item; projectId: number; refresh: () => Promise<void> }) {
   const action = useProjectAction(refresh)
-  const rows: [TargetField, string, string | null][] = [
-    ["target_unit_price", "Target unit price", amount(item.target_unit_price, item.target_currency)],
-    ["walk_away_unit_price", "Walk-away unit price", amount(item.walk_away_unit_price, item.target_currency)],
-    ["need_by", "Need-by date", item.need_by ? dateLabel(item.need_by + "T00:00:00") : null],
-    ["min_warranty_months", "Minimum warranty", item.min_warranty_months === null ? null : item.min_warranty_months + " months"],
-  ]
-  const officer = (field: TargetField) => item.targets_source[field] === "officer"
+  const missing = item.walk_away_unit_price === null
+  const [editing, setEditing] = useState(false)
+  const summary = [
+    amount(item.walk_away_unit_price, item.target_currency) && "Budget " + amount(item.walk_away_unit_price, item.target_currency),
+    amount(item.target_unit_price, item.target_currency) && "aiming for " + amount(item.target_unit_price, item.target_currency),
+    item.need_by && "need by " + dateLabel(item.need_by + "T00:00:00"),
+    item.min_warranty_months !== null && item.min_warranty_months + " mo warranty min.",
+  ].filter(Boolean).join(" · ")
 
+  if (!missing && !editing) {
+    return (
+      <section aria-labelledby="item-targets" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3 text-sm">
+        <p className="min-w-0"><span id="item-targets" className="font-medium">Budget & terms</span>
+          <span className="text-muted-foreground"> · {summary}</span></p>
+        <Button size="sm" variant="ghost" onClick={() => setEditing(true)}>Edit</Button>
+      </section>
+    )
+  }
+  const derived = item.targets_source.target_unit_price === "derived"
   return (
-    <section aria-labelledby="item-targets" className="space-y-4">
-      <div className="space-y-1">
-        <h3 id="item-targets" className="text-lg font-semibold tracking-tight">Commercial targets</h3>
-        <p className="text-sm text-muted-foreground">Matching and negotiation use these. Vendors never see them.</p>
+    <section aria-labelledby="item-targets" className="space-y-3 rounded-xl border border-border bg-card p-4 text-sm">
+      <div>
+        <h3 id="item-targets" className="font-semibold">{missing ? "Set the budget for this item" : "Budget & terms"}</h3>
+        <p className="text-muted-foreground">Used for every vendor negotiation. Vendors never see these.</p>
       </div>
-      <dl className="divide-y divide-border rounded-xl border border-border bg-card px-4 text-sm">
-        {rows.map(([field, label, value]) => {
-          const source = item.targets_source[field]
-          const evidence = source === "spec"
-            ? item.targets_evidence.find((entry) => entry.field === evidenceField[field]) : undefined
-          return (
-            <div key={field} className="grid gap-1 py-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
-              <dt className="text-muted-foreground">{label}</dt>
-              <dd className="space-y-0.5 wrap-anywhere">
-                <p className={value ? "font-medium" : "text-muted-foreground"}>{value ?? "Not set"}</p>
-                {source && <p className="text-muted-foreground">{sourceLabels[source]}
-                  {evidence && <> · <a className={linkClass} target="_blank" rel="noreferrer"
-                    href={documentUrl(projectId, evidence.document_version_id, evidence.page)}>
-                    “{evidence.excerpt}”, page {evidence.page}</a></>}
-                </p>}
-              </dd>
-            </div>
-          )
-        })}
-      </dl>
-      <details className="rounded-xl border border-border bg-card p-4 text-sm">
-        <summary className="cursor-pointer font-semibold text-primary">Edit targets</summary>
-        <form className="mt-3 space-y-3" onSubmit={(event) => {
-          event.preventDefault()
-          const fields = new FormData(event.currentTarget)
-          void action.run(async () => {
-            await saveJson(projectRoot(projectId) + "/items/" + item.id + "/targets", {
-              target_unit_price: optionalNumber(fields.get("target_unit_price")),
-              walk_away_unit_price: optionalNumber(fields.get("walk_away_unit_price")),
-              currency: fields.get("currency"),
-              need_by: optionalText(fields.get("need_by")),
-              min_warranty_months: optionalNumber(fields.get("min_warranty_months")),
-            }, "PUT")
-          })
-        }}>
-          <p className="text-muted-foreground">
-            Values you enter are kept as yours. Leave a field empty to use the spec sheet, the project default or
-            the derived target instead.
-          </p>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <Field label="Target unit price">
-              <Input name="target_unit_price" type="number" min="0" step="0.01"
-                defaultValue={officer("target_unit_price") ? String(item.target_unit_price ?? "") : ""} />
-            </Field>
-            <Field label="Walk-away unit price">
-              <Input name="walk_away_unit_price" type="number" min="0" step="0.01"
-                defaultValue={officer("walk_away_unit_price") ? String(item.walk_away_unit_price ?? "") : ""} />
-            </Field>
-            <Field label="Currency">
-              <select name="currency" className={selectClass} defaultValue={item.target_currency}>
-                {["GBP", "EUR", "USD"].map((code) => <option key={code}>{code}</option>)}
-              </select>
-            </Field>
-            <Field label="Need-by date">
-              <Input name="need_by" type="date" defaultValue={officer("need_by") ? item.need_by ?? "" : ""} />
-            </Field>
-            <Field label="Minimum warranty (months)">
-              <Input name="min_warranty_months" type="number" min="0" max="1200" step="1"
-                defaultValue={officer("min_warranty_months") ? String(item.min_warranty_months ?? "") : ""} />
-            </Field>
-          </div>
-          <ErrorNotice error={action.error} />
-          <Button size="sm" type="submit" disabled={action.busy}>Save targets</Button>
-        </form>
-      </details>
+      <form className="space-y-3" onSubmit={(event) => {
+        event.preventDefault()
+        const fields = new FormData(event.currentTarget)
+        void action.run(async () => {
+          await saveJson(projectRoot(projectId) + "/items/" + item.id + "/targets", {
+            target_unit_price: optionalNumber(fields.get("target_unit_price")),
+            walk_away_unit_price: optionalNumber(fields.get("walk_away_unit_price")),
+            currency: fields.get("currency"),
+            need_by: optionalText(fields.get("need_by")),
+            min_warranty_months: optionalNumber(fields.get("min_warranty_months")),
+          }, "PUT")
+          setEditing(false)
+        })
+      }}>
+        <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_6rem]">
+          <Field label="Max price per unit">
+            <Input name="walk_away_unit_price" type="number" min="0" step="0.01" required
+              defaultValue={item.walk_away_unit_price ?? ""} />
+          </Field>
+          <Field label="Target price (optional)">
+            <Input name="target_unit_price" type="number" min="0" step="0.01"
+              defaultValue={derived ? "" : item.target_unit_price ?? ""} />
+          </Field>
+          <Field label="Currency">
+            <select name="currency" className={selectClass} defaultValue={item.target_currency}>
+              {["GBP", "EUR", "USD"].map((code) => <option key={code}>{code}</option>)}
+            </select>
+          </Field>
+          <Field label="Need by">
+            <Input name="need_by" type="date" defaultValue={item.need_by ?? ""} />
+          </Field>
+          <Field label="Min. warranty (months)">
+            <Input name="min_warranty_months" type="number" min="0" max="1200" step="1"
+              defaultValue={item.min_warranty_months ?? ""} />
+          </Field>
+        </div>
+        <ErrorNotice error={action.error} />
+        <div className="flex gap-2">
+          <Button size="sm" type="submit" disabled={action.busy}>Save</Button>
+          {!missing && <Button size="sm" type="button" variant="ghost" onClick={() => setEditing(false)}>Cancel</Button>}
+        </div>
+      </form>
     </section>
   )
 }

@@ -1,27 +1,24 @@
-import { useState, type FormEvent } from "react"
-import { ErrorNotice, Field, panelClass, useProjectAction } from "@/components/ProjectControls"
+import { ErrorNotice, linkClass, panelClass, useProjectAction } from "@/components/ProjectControls"
 import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
 import { currentPersonaId } from "@/persona"
 import {
-  projectRoot, saveJson, timeLabel, type Negotiation, type NegotiationTerms, type NegotiationTurn,
+  projectItemPath, projectRoot, saveJson, timeLabel, type Negotiation, type NegotiationTerms, type NegotiationTurn,
 } from "@/projectApi"
 
 const statusLabels: Record<Negotiation["status"], string> = {
-  awaiting_vendor: "Waiting for the vendor",
-  awaiting_officer: "Needs your review",
-  agreed: "Agreed, ready to approve",
-  walked_away: "Walked away",
-  disqualified: "Disqualified on spec",
+  awaiting_vendor: "Waiting for vendor",
+  awaiting_officer: "Needs you",
+  agreed: "Agreed",
+  walked_away: "Ended",
+  disqualified: "Doesn't meet spec",
   vendor_declined: "Vendor declined",
 }
-const actionLabels: Record<NegotiationTurn["action"], string> = {
-  ask: "Asked for details", counter: "Countered", accept: "Accepted", escalate: "Escalated",
-  walk_away: "Walked away", close: "Closed",
+const statusTones: Partial<Record<Negotiation["status"], string>> = {
+  awaiting_officer: "warning", agreed: "success", walked_away: "destructive", disqualified: "destructive", vendor_declined: "destructive",
 }
-const scenarioLabels: Record<string, string> = {
-  cooperative: "Cooperative", firm_on_price: "Firm on price", slow_delivery: "Slow delivery",
-  spec_gap: "Spec gap", decline: "Declines",
+const actionLabels: Record<NegotiationTurn["action"], string> = {
+  ask: "Asked for details", counter: "Countered", accept: "Accepted", escalate: "Paused for review",
+  walk_away: "Walked away", close: "Closed",
 }
 
 function money(value: string | null, currency: string | null) {
@@ -30,99 +27,31 @@ function money(value: string | null, currency: string | null) {
 }
 
 function termsLabel(terms: NegotiationTerms | null) {
-  if (!terms) return "—"
+  if (!terms || terms.unit_price === null) return null
   return [
-    money(terms.unit_price, terms.currency) ?? "price unknown",
-    terms.lead_time_days === null ? "lead time unknown" : terms.lead_time_days + " days",
-    terms.warranty_months === null ? "warranty unknown" : terms.warranty_months + " months warranty",
-  ].join(" · ")
+    money(terms.unit_price, terms.currency),
+    terms.lead_time_days !== null && terms.lead_time_days + " days",
+    terms.warranty_months !== null && terms.warranty_months + " mo warranty",
+  ].filter(Boolean).join(" · ")
 }
 
-function LimitsForm({ negotiation, url, refresh }: { negotiation: Negotiation; url: string; refresh: () => Promise<void> }) {
-  const action = useProjectAction(refresh)
-  const limits = negotiation.limits
-
-  function save(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    const form = new FormData(event.currentTarget)
-    const number = (key: string) => String(form.get(key) ?? "").trim() || null
-    void action.run(async () => {
-      await saveJson(url + "/limits", {
-        currency: limits.currency, target_unit_price: number("target"), walk_away_unit_price: number("walk_away"),
-        need_by: number("need_by"), min_warranty_months: number("warranty") === null ? null : Number(form.get("warranty")),
-        max_rounds: Number(form.get("rounds")),
-      }, "PUT")
-    })
+/** One plain sentence on what the officer should do, instead of the agent's internal reason. */
+function nextStep(negotiation: Negotiation, itemHref: string) {
+  if (negotiation.status !== "awaiting_officer") return null
+  const reason = negotiation.escalation_reason ?? ""
+  if (/target|walk-away|budget/i.test(reason)) {
+    return <>Set a budget for this item so the agent can negotiate. <a className={linkClass} href={itemHref}>Set budget</a></>
   }
-
-  return (
-    <form className="grid gap-3 sm:grid-cols-5" onSubmit={save}>
-      <Field label={"Target (" + limits.currency + ")"}>
-        <Input name="target" type="number" min="0" step="0.01" defaultValue={limits.target_unit_price ?? ""} />
-      </Field>
-      <Field label={"Walk-away (" + limits.currency + ")"}>
-        <Input name="walk_away" type="number" min="0" step="0.01" defaultValue={limits.walk_away_unit_price ?? ""} />
-      </Field>
-      <Field label="Need by"><Input name="need_by" type="date" defaultValue={limits.need_by ?? ""} /></Field>
-      <Field label="Min. warranty (months)">
-        <Input name="warranty" type="number" min="0" max="1200" defaultValue={limits.min_warranty_months ?? ""} />
-      </Field>
-      <Field label="Max. rounds">
-        <Input name="rounds" type="number" min="1" max="12" required defaultValue={limits.max_rounds} />
-      </Field>
-      <div className="flex items-center gap-3 sm:col-span-5">
-        <Button size="sm" type="submit" disabled={action.busy}>Save limits</Button>
-        <ErrorNotice error={action.error} />
-      </div>
-    </form>
-  )
+  const draft = [...negotiation.turns].reverse().find((turn) => turn.draft_status === "ready")
+  if (draft) return <>Review the agent's reply before it goes out. <a className={linkClass} href={"#draft-" + draft.draft_id}>Review draft</a></>
+  return "Review the vendor's latest reply."
 }
 
-function Turn({ turn }: { turn: NegotiationTurn }) {
-  const failed = turn.guardrail_results.filter((result) => !result.passed)
-  return (
-    <li className="space-y-2 border-t pt-3 text-sm first:border-t-0 first:pt-0">
-      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-        <span className="font-medium">{actionLabels[turn.action]}</span>
-        {turn.proposed_terms && <span>{termsLabel(turn.proposed_terms)}</span>}
-        {turn.auto_sent && <span className="rounded-md bg-secondary px-1.5 py-0.5 text-xs font-medium">Sent by the agent</span>}
-        {!turn.auto_sent && turn.sent_at && <span className="rounded-md bg-secondary px-1.5 py-0.5 text-xs font-medium">Sent by procurement</span>}
-        {turn.draft_status === "ready" && <a className="text-xs font-medium text-primary underline" href={"#draft-" + turn.draft_id}>Review draft</a>}
-        <span className="text-xs text-muted-foreground">{timeLabel(turn.created_at)}</span>
-      </div>
-      <p className="text-muted-foreground">{turn.rationale}</p>
-      {turn.inbound_message_id && <a className="text-xs font-medium text-primary underline" href={"#message-" + turn.inbound_message_id}>
-        Vendor reply this answers</a>}
-      {turn.guardrail_results.length > 0 && <details>
-        <summary className="cursor-pointer text-xs font-medium">
-          {failed.length ? `${failed.length} guardrail check${failed.length > 1 ? "s" : ""} failed` : "All guardrail checks passed"}
-        </summary>
-        <table className="mt-2 w-full text-left text-xs">
-          <thead><tr><th scope="col" className="pr-3 font-medium">Check</th><th scope="col" className="pr-3 font-medium">Result</th>
-            <th scope="col" className="font-medium">Detail</th></tr></thead>
-          <tbody>
-            {turn.guardrail_results.map((result) => <tr key={result.check}>
-              <th scope="row" className="pr-3 font-normal">{result.check}</th>
-              <td className={"pr-3 " + (result.passed ? "" : "font-medium text-destructive")}>{result.passed ? "Passed" : "Failed"}</td>
-              <td className="wrap-anywhere">{result.detail}</td>
-            </tr>)}
-          </tbody>
-        </table>
-      </details>}
-      {turn.draft_body && <details>
-        <summary className="cursor-pointer text-xs font-medium">Email</summary>
-        <p className="mt-2 whitespace-pre-wrap wrap-anywhere">{turn.draft_body}</p>
-      </details>}
-    </li>
-  )
-}
-
-/** The negotiation agent's state for one RFQ: where it stands, what it may not cross, and each move it made. */
+/** Where the negotiation stands with this vendor, in one glance. */
 export default function NegotiationPanel({ projectId, negotiations, refresh }: {
   projectId: number; negotiations: Negotiation[]; refresh: () => Promise<void>
 }) {
   const action = useProjectAction(refresh)
-  const [editing, setEditing] = useState<number | null>(null)
   const procurement = currentPersonaId() === "procurement"
   if (!negotiations.length) return null
 
@@ -130,47 +59,38 @@ export default function NegotiationPanel({ projectId, negotiations, refresh }: {
     {negotiations.map((negotiation) => {
       const url = projectRoot(projectId) + "/negotiations/" + negotiation.id
       const open = !["agreed", "walked_away", "disqualified", "vendor_declined"].includes(negotiation.status)
-      const limits = negotiation.limits
+      const quote = termsLabel(negotiation.agreed_terms) ?? termsLabel(negotiation.vendor_terms)
+      const step = nextStep(negotiation, projectItemPath(projectId, negotiation.item_id))
+      const sent = negotiation.turns.filter((turn) => turn.sent_at)
       return (
         <section key={negotiation.id} aria-label={"Negotiation for " + negotiation.item_name} className={panelClass}>
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <h3 className="font-semibold">Negotiation · {negotiation.item_name}</h3>
-              <p className="text-sm">
-                <span className="font-medium">{statusLabels[negotiation.status]}</span>
-                {negotiation.paused && " · Paused"} · Round {negotiation.round} of {limits.max_rounds}
-                {negotiation.simulated_scenario && " · Simulated vendor: " + (scenarioLabels[negotiation.simulated_scenario] ?? negotiation.simulated_scenario)}
-              </p>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="font-semibold">Negotiation</h3>
+              <span className="status-badge" data-tone={statusTones[negotiation.status]}>
+                {negotiation.paused ? "Paused" : statusLabels[negotiation.status]}
+              </span>
             </div>
-            {procurement && open && <div className="flex gap-2">
-              <Button size="sm" variant="outline" disabled={action.busy} onClick={() => void action.run(async () => {
-                await saveJson(url + (negotiation.paused ? "/resume" : "/pause"), {})
-              })}>{negotiation.paused ? "Resume" : "Pause"}</Button>
-              <Button size="sm" variant="outline" aria-expanded={editing === negotiation.id}
-                onClick={() => setEditing(editing === negotiation.id ? null : negotiation.id)}>Edit limits</Button>
-            </div>}
+            {procurement && open && <Button size="sm" variant="ghost" disabled={action.busy} onClick={() => void action.run(async () => {
+              await saveJson(url + (negotiation.paused ? "/resume" : "/pause"), {})
+            })}>{negotiation.paused ? "Resume" : "Pause"}</Button>}
           </div>
+          <div>
+            <p className="text-xs text-muted-foreground">{negotiation.agreed_terms ? "Agreed quote" : "Latest quote"}</p>
+            <p className="text-lg font-semibold tabular-nums">{quote ?? "Waiting for prices"}</p>
+          </div>
+          {step && <p role="status" className="text-sm">{step}</p>}
           <ErrorNotice error={action.error} />
-          {negotiation.escalation_reason && negotiation.status === "awaiting_officer" &&
-            <p role="status" className="text-sm"><span className="font-medium">Why it stopped:</span> {negotiation.escalation_reason}</p>}
-          <dl className="grid gap-x-6 gap-y-2 text-sm sm:grid-cols-2">
-            <div><dt className="text-muted-foreground">Vendor's current terms</dt>
-              <dd>{termsLabel(negotiation.vendor_terms)}{negotiation.vendor_terms.final ? " (final offer)" : ""}</dd></div>
-            {negotiation.agreed_terms && <div><dt className="text-muted-foreground">Agreed terms</dt>
-              <dd>{termsLabel(negotiation.agreed_terms)} · subject to contract and approval</dd></div>}
-            {procurement && <div><dt className="text-muted-foreground">Limits (procurement only)</dt>
-              <dd>Target {money(limits.target_unit_price, limits.currency) ?? "not set"} ·
-                Walk-away {money(limits.walk_away_unit_price, limits.currency) ?? "not set"} ·
-                Need by {limits.need_by ?? "not set"} · Min. warranty {limits.min_warranty_months ?? "not set"}
-                {limits.min_warranty_months !== null && " months"}</dd></div>}
-          </dl>
-          {procurement && editing === negotiation.id && <LimitsForm negotiation={negotiation} url={url} refresh={async () => {
-            setEditing(null)
-            await refresh()
-          }} />}
-          {negotiation.turns.length > 0 && <ol aria-label="Agent turns" className="space-y-3">
-            {negotiation.turns.map((turn) => <Turn key={turn.id} turn={turn} />)}
-          </ol>}
+          {sent.length > 0 && <details className="text-sm">
+            <summary className="cursor-pointer text-muted-foreground">History ({sent.length})</summary>
+            <ol className="mt-2 space-y-1">
+              {sent.map((turn) => <li key={turn.id} className="flex flex-wrap gap-x-2">
+                <span>{actionLabels[turn.action]}</span>
+                {turn.proposed_terms && <span className="text-muted-foreground">{termsLabel(turn.proposed_terms)}</span>}
+                <span className="text-muted-foreground">· {timeLabel(turn.sent_at ?? turn.created_at)}</span>
+              </li>)}
+            </ol>
+          </details>}
         </section>
       )
     })}

@@ -193,6 +193,13 @@ def record_turn(db: Connection, run: dict, result: dict, account: str | None) ->
         WHERE id = %s
     """, (Jsonb(result["vendor_terms"]), Jsonb(result["requirement_status"]),
           Jsonb(turn["proposed_terms"]) if turn["proposed_terms"] else None, negotiation["id"]))
+    try:
+        with db.transaction():
+            record_quote(db, {**negotiation, "vendor_terms": result["vendor_terms"],
+                              "requirement_status": result["requirement_status"]},
+                         result["vendor_terms"], run["input"]["message_id"])
+    except HTTPException:
+        pass  # A quote that can't be recorded automatically can still be logged by hand.
     draft_id = None
     if action != "close" and turn["email_body"].strip():
         db.execute("""
@@ -243,7 +250,8 @@ def apply_turn(db: Connection, negotiation: dict, turn: dict) -> None:
         status = "disqualified" if turn["outcome"] == "disqualified" else "walked_away"
     round_step = 1 if action in REPLY_ACTIONS else 0
     db.execute("UPDATE negotiation_turns SET sent_at = COALESCE(sent_at, now()) WHERE id = %s", (turn["id"],))
-    offer_id = record_offer(db, negotiation, turn) if action == "accept" else None
+    offer_id = record_quote(db, negotiation, turn["proposed_terms"] or negotiation["vendor_terms"],
+                            turn["inbound_message_id"], agreed=True) if action == "accept" else None
     db.execute("""
         UPDATE negotiations SET status = %s, round = round + %s, escalation_reason = NULL,
             agreed_terms = CASE WHEN %s THEN proposed_terms ELSE agreed_terms END,
@@ -265,40 +273,71 @@ def on_draft_queued(db: Connection, draft: dict) -> None:
     apply_turn(db, negotiation, turn)
 
 
-def record_offer(db: Connection, negotiation: dict, turn: dict) -> int:
+def record_quote(db: Connection, negotiation: dict, terms_json: dict | None, message_id: int | None,
+                 *, agreed: bool = False) -> int | None:
+    """A vendor reply that names a price becomes that vendor's quote. One offer per reply, so re-analysis is a no-op
+    and a newer reply supersedes the older quote in the comparison."""
     from backend.project_quotes import OfferInput, insert_offer  # project_quotes imports the shared projects router
 
-    terms = Terms.from_json(turn["proposed_terms"] or negotiation["vendor_terms"])
-    evidence = (negotiation["vendor_terms"] or {}).get("evidence", {})
+    terms = Terms.from_json(terms_json)
+    if terms.unit_price is None or not message_id:
+        return None
+    existing = db.execute("SELECT id FROM project_offers WHERE item_id = %s AND message_id = %s ORDER BY id DESC LIMIT 1",
+                          (negotiation["item_id"], message_id)).fetchone()
+    if existing:
+        if agreed:
+            db.execute("UPDATE project_offers SET notes = %s WHERE id = %s",
+                       ("Agreed terms, subject to contract.", existing["id"]))
+        return existing["id"]
+    currency = terms.currency or (negotiation["limits"] or {}).get("currency") or "GBP"
+    evidence = (terms_json or {}).get("evidence") or (negotiation["vendor_terms"] or {}).get("evidence") or {}
     issue = store.required(db.execute("""
         SELECT issue.id FROM project_rfq_issues issue JOIN project_rfq_issue_items ii ON ii.issue_id = issue.id
         WHERE issue.rfq_id = %s AND ii.item_id = %s ORDER BY issue.sent_at DESC, issue.id DESC LIMIT 1
     """, (negotiation["rfq_id"], negotiation["item_id"])).fetchone(), "RFQ issue")
     assessments = [{"requirement_id": requirement_id, "excerpt": entry["excerpt"][:4_000],
                     "status": "meets" if entry["status"] == "confirmed" else "deviation"}
-                   for requirement_id, entry in (negotiation["requirement_status"] or {}).items()]
+                   for requirement_id, entry in (negotiation["requirement_status"] or {}).items()
+                   if entry.get("excerpt")]
 
     def excerpt(key: str, fallback: str) -> str:
         return ((evidence.get(key) or {}).get("excerpt") or fallback)[:1_000]
 
-    price_text = f"{terms.currency} {terms.unit_price:,.2f} per unit"
-    comparison = {
-        "price": {"amount": str(terms.unit_price), "currency": terms.currency, "basis": "unit_price",
-                  "evidence": excerpt("unit_price", price_text)},
-        "delivery": {"kind": "days_from_order", "days": terms.lead_time_days,
-                     "evidence": excerpt("lead_time_days", f"{terms.lead_time_days} days from order")},
-        "warranty": {"months": terms.warranty_months, "coverage": "Vendor warranty",
-                     "evidence": excerpt("warranty_months", f"{terms.warranty_months} months")},
-    }
+    price_text = f"{currency} {terms.unit_price:,.2f} per unit"
+    comparison: dict = {"price": {"amount": str(terms.unit_price), "currency": currency, "basis": "unit_price",
+                                  "evidence": excerpt("unit_price", price_text)}}
+    if terms.lead_time_days is not None:
+        comparison["delivery"] = {"kind": "days_from_order", "days": terms.lead_time_days,
+                                  "evidence": excerpt("lead_time_days", f"{terms.lead_time_days} days from order")}
+    if terms.warranty_months is not None:
+        comparison["warranty"] = {"months": terms.warranty_months, "coverage": "Vendor warranty",
+                                  "evidence": excerpt("warranty_months", f"{terms.warranty_months} months")}
     offer = insert_offer(db, negotiation["project_id"], OfferInput.model_validate({
         "issue_id": issue["id"], "item_id": negotiation["item_id"], "price": f"{terms.unit_price:.2f}",
-        "currency": terms.currency, "lead_time": f"{terms.lead_time_days} days from order",
-        "notes": (f"Agreed by the negotiation agent in round {negotiation['round']}, subject to contract and internal "
-                  f"approval. Warranty {terms.warranty_months} months; quote valid {terms.validity_days} days."),
-        "message_id": turn["inbound_message_id"], "excerpt": excerpt("unit_price", price_text),
+        "currency": currency,
+        "lead_time": "" if terms.lead_time_days is None else f"{terms.lead_time_days} days from order",
+        "notes": "Agreed terms, subject to contract." if agreed else "",
+        "message_id": message_id, "excerpt": excerpt("unit_price", price_text),
         "assessments": assessments, "comparison_terms": comparison,
     }))
     return offer["id"]
+
+
+def sync_item_limits(db: Connection, item_id: int) -> None:
+    """Item targets are set once per item: open negotiations pick up changes, and any that stopped for review plan
+    again with them."""
+    limits = Jsonb(limits_for(db, item_id).to_json())
+    changed = db.execute("""
+        UPDATE negotiations SET limits = %s, updated_at = now()
+        WHERE item_id = %s AND status <> ALL(%s) AND limits IS DISTINCT FROM %s RETURNING *
+    """, (limits, item_id, TERMINAL, limits)).fetchall()
+    for negotiation in changed:
+        if negotiation["status"] == "awaiting_officer" and not negotiation["paused"]:
+            db.execute("""
+                UPDATE project_drafts SET status = 'superseded', edit_version = edit_version + 1
+                WHERE rfq_id = %s AND kind = 'negotiation' AND status = 'ready'
+            """, (negotiation["rfq_id"],))
+            rerun_latest(db, negotiation)
 
 
 def expects_reply(db: Connection, draft: dict) -> bool:

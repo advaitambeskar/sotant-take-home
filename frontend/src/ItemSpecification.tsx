@@ -154,6 +154,7 @@ function RevisionScreen({ data, item, revision, revisions, tab, navigate, refres
           </DropdownMenu.Root>}
         </div>
         <div className="mt-5"><ErrorNotice error={action.error} /></div>
+        <div className="mt-4"><ItemTargets item={item} projectId={projectId} refresh={refresh} /></div>
         {activeAttachment && (
           <AttachmentBanner projectId={projectId} file={activeAttachment} attachments={attachments}
             select={(id) => setSelection({ id, page: 1 })} preview={(trigger) => {
@@ -372,7 +373,6 @@ function ItemDetails({ item, projectId, refresh }: { item: Item; projectId: numb
         <summary className="cursor-pointer font-semibold text-primary">Edit item details</summary>
         <ItemEditor projectId={projectId} item={item} refresh={refresh} />
       </details>
-      <ItemTargets item={item} projectId={projectId} refresh={refresh} />
     </section>
   )
 }

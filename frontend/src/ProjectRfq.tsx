@@ -316,6 +316,42 @@ function DraftEditor({ draft, detail, data, compose, readOnly, refresh }: {
   )
 }
 
+/** The new part of an email: drops the quoted thread that mail clients append below a reply. */
+function replyText(body: string) {
+  const lines = body.replace(/\r\n/g, "\n").split("\n")
+  const cut = lines.findIndex((line) => /^On .+wrote:$/.test(line.trim()) || line.trimStart().startsWith(">")
+    || /^-{2,}\s*Original Message/i.test(line.trim()))
+  return (cut > 0 ? lines.slice(0, cut) : lines).join("\n").trim()
+}
+
+function ThreadMessage({ message, vendor, latest, saving, savePdf }: {
+  message: Message; vendor: string; latest: boolean; saving: boolean; savePdf: (attachmentId: string) => void
+}) {
+  const inbound = message.direction === "inbound"
+  const text = replyText(message.body)
+  const long = text.length > 320 || text.split("\n").length > 6
+  const [expanded, setExpanded] = useState(latest)
+  const pdfs = message.attachments.filter((entry) => entry.mime_type === "application/pdf" || entry.name.toLowerCase().endsWith(".pdf"))
+  return (
+    <li id={"message-" + message.id} tabIndex={-1} className={"flex scroll-mt-4 " + (inbound ? "justify-start" : "justify-end")}>
+      <article className={"w-full max-w-[85%] space-y-2 rounded-2xl border border-border px-4 py-3 text-sm "
+        + (inbound ? "bg-card" : "bg-secondary")}>
+        <header className="flex items-baseline justify-between gap-3">
+          <span className="font-medium wrap-anywhere">{inbound ? vendor : "You"}</span>
+          <time dateTime={message.sent_at} className="shrink-0 text-xs text-muted-foreground">{timeLabel(message.sent_at)}</time>
+        </header>
+        <p className={"whitespace-pre-wrap wrap-anywhere " + (long && !expanded ? "line-clamp-4" : "")}>{text || message.body}</p>
+        {long && <button type="button" className="text-xs font-medium text-primary" onClick={() => setExpanded(!expanded)}>
+          {expanded ? "Show less" : "Show more"}</button>}
+        {pdfs.map((entry) => <div key={entry.id} className="flex flex-wrap items-center gap-2 text-xs">
+          <span className="rounded-md bg-background px-2 py-1 wrap-anywhere">{entry.name}</span>
+          <Button size="sm" variant="ghost" disabled={saving} onClick={() => savePdf(entry.id)}>Save to project</Button>
+        </div>)}
+      </article>
+    </li>
+  )
+}
+
 function Correspondence({ detail, projectId, showMessageForm, refresh }: {
   detail: RfqDetail; projectId: number; showMessageForm: boolean; refresh: () => Promise<void>
 }) {
@@ -349,15 +385,15 @@ function Correspondence({ detail, projectId, showMessageForm, refresh }: {
 
   return (
     <section className="space-y-4">
-      <div className="flex flex-wrap items-center gap-3">
-        <h3 className="font-semibold">Vendor correspondence</h3>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h3 className="font-semibold">Emails</h3>
         {detail.rfq.gmail_thread_id ? (
-          <Button size="sm" variant="outline" disabled={action.busy} onClick={() => void action.run(async () => {
+          <Button size="sm" variant="ghost" disabled={action.busy} onClick={() => void action.run(async () => {
             const result = await saveJson<{ imported: number }>(base + "/gmail/refresh", {})
-            setNotice(result.imported + " new messages imported.")
-          })}>Refresh Gmail</Button>
-        ) : (
-          <Button size="sm" variant="outline" disabled={searchAction.busy} onClick={() => search()}>Find Gmail thread</Button>
+            setNotice(result.imported ? result.imported + " new messages." : "Up to date.")
+          })}>Refresh</Button>
+        ) : !detail.rfq.contact_email.trim().toLowerCase().endsWith(".invalid") && (
+          <Button size="sm" variant="ghost" disabled={searchAction.busy} onClick={() => search()}>Find Gmail thread</Button>
         )}
       </div>
       <ErrorNotice error={action.error || searchAction.error} />
@@ -378,24 +414,16 @@ function Correspondence({ detail, projectId, showMessageForm, refresh }: {
         </div>
       )}
       {detail.messages.length === 0 && <p className="text-sm text-muted-foreground">No messages yet.</p>}
-      {detail.messages.map((message) => (
-        <details id={"message-" + message.id} tabIndex={-1} className="glass-tile scroll-mt-4 space-y-4 p-4 sm:p-5" key={message.id}
-          open={message.id === detail.messages.at(-1)?.id ? true : undefined}>
-          <summary className="cursor-pointer text-sm font-medium">
-            {message.direction === "inbound" ? "Vendor reply" : "Sent"} · {message.subject || message.sender || "Message"} · {timeLabel(message.sent_at)}
-          </summary>
-          {message.sender && <p className="text-xs text-muted-foreground">{message.sender}</p>}
-          <p className="whitespace-pre-wrap text-sm wrap-anywhere">{message.body}</p>
-          {message.attachments.filter((entry) => entry.mime_type === "application/pdf" || entry.name.toLowerCase().endsWith(".pdf"))
-            .map((entry) => <div key={entry.id} className="flex flex-wrap items-center gap-2 text-sm">
-              <span>{entry.name}</span>
-              <Button size="sm" variant="outline" disabled={action.busy} onClick={() => void action.run(async () => {
-                await saveJson(base + "/messages/" + message.id + "/attachments/" + encodeURIComponent(entry.id), {})
-                setNotice("PDF saved to the project.")
-              })}>Save PDF to project</Button>
-            </div>)}
-        </details>
-      ))}
+      {detail.messages.length > 0 && <ol aria-label="Email thread" className="space-y-3">
+        {detail.messages.map((message) => (
+          <ThreadMessage key={message.id} message={message} vendor={detail.rfq.company_name}
+            latest={message.id === detail.messages.at(-1)?.id} saving={action.busy}
+            savePdf={(attachmentId) => void action.run(async () => {
+              await saveJson(base + "/messages/" + message.id + "/attachments/" + encodeURIComponent(attachmentId), {})
+              setNotice("PDF saved to the project.")
+            })} />
+        ))}
+      </ol>}
       {showMessageForm && (
         <details className={panelClass}>
           <summary className="cursor-pointer text-sm font-medium">Log a message</summary>
@@ -611,7 +639,7 @@ export default function ProjectRfq({ data, rfqId, itemId, focusedVendor, refresh
           <h3 className="font-semibold">{detail.rfq.closed_at ? "This RFQ is closed" : "Prepare an RFQ"}</h3>
           {issuanceForm}
         </section>,
-        correspondence: <>{negotiationPanel}{quoteReview}{correspondence}{replyReviews}</>,
+        correspondence: <>{negotiationPanel}{quoteReview}{correspondence}</>,
         details: <>
           <section className={panelClass}>
             <h3 className="font-semibold">{detail.rfq.subject}</h3>

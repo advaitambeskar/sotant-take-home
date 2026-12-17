@@ -5,10 +5,11 @@ type PageLink = { href: string; label: string }
 
 export const projectsLink: PageLink = { href: "/project", label: "Projects" }
 
-export function PageHeader({ title, ancestors, description, actions }: {
+export function PageHeader({ title, ancestors, description, facts, actions }: {
   title: string
   ancestors?: PageLink[]
   description?: ReactNode
+  facts?: { label: string; value: ReactNode }[]
   actions?: ReactNode
 }) {
   return (
@@ -18,7 +19,7 @@ export function PageHeader({ title, ancestors, description, actions }: {
           <ol className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-muted-foreground">
             {ancestors.map(({ href, label }) => (
               <li key={href} className="flex min-w-0 items-center gap-2">
-                <a href={href} className="rounded-sm wrap-anywhere hover:text-primary hover:underline">{label}</a>
+                <a href={href} className="rounded-sm wrap-anywhere hover:underline">{label}</a>
                 <ChevronRight aria-hidden="true" className="size-3.5 shrink-0" />
               </li>
             ))}
@@ -28,8 +29,16 @@ export function PageHeader({ title, ancestors, description, actions }: {
       )}
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0 space-y-2">
-          <h1 className="text-3xl leading-tight font-semibold tracking-tight wrap-anywhere sm:text-4xl">{title}</h1>
+          <h1 className="font-display text-[34px] leading-tight font-semibold tracking-[-0.01em] wrap-anywhere">{title}</h1>
           {description && <div className="max-w-3xl text-sm leading-relaxed text-muted-foreground">{description}</div>}
+          {facts && facts.length > 0 && <dl className="flex flex-wrap gap-2 wrap-anywhere">
+            {facts.map(({ label, value }) => (
+              <div key={label} className="page-fact">
+                <dt className="inline text-muted-foreground">{label}</dt>{" "}
+                <dd className="inline font-semibold">{value}</dd>
+              </div>
+            ))}
+          </dl>}
         </div>
         {actions}
       </div>

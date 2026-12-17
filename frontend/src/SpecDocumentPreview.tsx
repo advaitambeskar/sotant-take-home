@@ -142,14 +142,14 @@ function PreviewFile({ projectId, file, sourceOnly, page, open, selectPage, expa
           <a href={openUrl} target="_blank" rel="noreferrer"><ExternalLink aria-hidden="true" /> Open PDF</a>
         </Button>
         <Button type="button" variant="outline" size="icon-lg" aria-label="Expand PDF preview"
-          className="bg-card" onClick={(event) => expand(event.currentTarget)}>
+          onClick={(event) => expand(event.currentTarget)}>
           <Maximize aria-hidden="true" />
         </Button>
       </div>
       <Dialog.Root open={open} onOpenChange={(next) => { if (!next) close() }}>
         <Dialog.Portal>
           <Dialog.Overlay className="fixed inset-0 z-40 bg-foreground/50" />
-          <Dialog.Content className="surface fixed inset-x-3 top-1/2 z-50 mx-auto flex max-h-[92dvh] max-w-4xl -translate-y-1/2 flex-col p-4 shadow-xl sm:inset-x-8 sm:p-5"
+          <Dialog.Content className="floating-surface fixed inset-x-3 top-1/2 z-50 mx-auto flex max-h-[92dvh] max-w-4xl -translate-y-1/2 flex-col rounded-panel p-4 sm:inset-x-8 sm:p-5"
             onCloseAutoFocus={(event) => event.preventDefault()}>
             <div className="mb-3 flex items-start justify-between gap-3">
               <div className="min-w-0">

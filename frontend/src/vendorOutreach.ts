@@ -2,6 +2,7 @@ import { type OutreachAction, type Rfq } from "@/projectApi"
 
 const actions = {
   retry_send: { label: "Retry send", priority: 0 },
+  review_regret: { label: "Review regret email", priority: 1 },
   review_follow_up: { label: "Review follow-up", priority: 1 },
   review_quote: { label: "Review quote", priority: 2 },
   review_rfq: { label: "Review RFQ draft", priority: 3 },

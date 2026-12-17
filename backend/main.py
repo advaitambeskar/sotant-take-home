@@ -15,7 +15,12 @@ from starlette.concurrency import run_in_threadpool
 from agents.assistant import run_agent
 from backend import project_store, vendor_store
 from backend.google_workspace import router as google_router
+from backend.personas import router as personas_router
+from backend.notifications import router as inbox_router
+from backend.project_contracts import router as project_contracts_router
 from backend.project_quotes import router as project_quotes_router
+from backend.project_rankings import router as project_rankings_router
+from backend.project_negotiations import router as project_negotiations_router
 from backend.project_rfqs import router as project_rfqs_router
 from backend.projects import router as projects_router
 from backend.vendors import router as vendor_router
@@ -37,6 +42,11 @@ app.include_router(vendor_router)
 app.include_router(projects_router)
 app.include_router(project_rfqs_router)
 app.include_router(project_quotes_router)
+app.include_router(project_rankings_router)
+app.include_router(project_negotiations_router)
+app.include_router(inbox_router)
+app.include_router(project_contracts_router)
+app.include_router(personas_router)
 logger = logging.getLogger(__name__)
 
 

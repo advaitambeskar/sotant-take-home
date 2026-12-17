@@ -4,10 +4,11 @@ import { ErrorNotice, Field, linkClass, panelClass, selectClass, useProjectActio
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import ProjectRfq from "@/ProjectRfq"
+import VendorRanking from "@/VendorRanking"
 import { RfqThreadSelector } from "@/VendorRfqWorkspace"
 import {
-  dateLabel, itemVendorPath, projectItemSectionPath, projectRoot, projectView, requestJson, rfqPath, rfqStatus, saveJson, timeLabel,
-  type Item, type Rfq, type Vendor, type Workspace,
+  dateLabel, itemVendorPath, preferenceLabels, projectItemSectionPath, projectRoot, projectView, requestJson, rfqPath,
+  rfqStatus, saveJson, timeLabel, type Item, type Rfq, type Vendor, type VendorSelectionEvidence, type Workspace,
 } from "@/projectApi"
 import { actionAnchor, vendorOutreach, type VendorOutreach } from "@/vendorOutreach"
 
@@ -78,12 +79,12 @@ function RfqForm({ data, item, vendorId }: { data: Workspace; item: Item; vendor
 
 function VendorTable({ projectId, itemId, vendors }: { projectId: number; itemId: number; vendors: VendorOutreach[] }) {
   const columns = useMemo(() => vendorColumns.columns([
-    vendorColumns.accessor("name", { header: "Vendor", meta: { rowHeader: true }, cell: ({ row, getValue }) => (
-      <a className={linkClass} href={itemVendorPath(projectId, itemId, row.original.id)}>{getValue()}</a>
-    ) }),
+    vendorColumns.accessor("name", { header: "Vendor", meta: { rowHeader: true }, cell: ({ row, getValue }) => {
+      return <a className={linkClass} href={itemVendorPath(projectId, itemId, row.original.id)}>{getValue()}</a>
+    } }),
     vendorColumns.accessor("status", { header: "Status", cell: ({ row, getValue }) => {
       const { id, action, defaultThread } = row.original
-      return action ? <a className="font-semibold text-warning underline underline-offset-4"
+      return action ? <a className="status-badge underline underline-offset-4" data-tone="warning"
         href={itemVendorPath(projectId, itemId, id, defaultThread.id) + "#" + actionAnchor(action)}>{getValue()}</a>
         : <span>{getValue()}</span>
     } }),
@@ -91,14 +92,10 @@ function VendorTable({ projectId, itemId, vendors }: { projectId: number; itemId
       const value = getValue()
       return value ? <time dateTime={value}>{timeLabel(value)}</time> : "—"
     } }),
-    vendorColumns.accessor("replyDue", { header: "Reply due", cell: ({ getValue }) => {
-      const value = getValue()
-      return value ? <time dateTime={value}>{dateLabel(value + "T00:00:00")}</time> : "—"
-    } }),
   ]), [projectId, itemId])
 
-  return <DataTable label="Vendor outreach" rows={vendors} columns={columns} rowId={(row) => String(row.id)}
-    rowClassName={(row) => row.action ? "bg-warning-soft" : undefined} />
+  return <DataTable label="Vendors" rows={vendors} columns={columns} rowId={(row) => String(row.id)}
+    rowClassName={(row) => row.action ? "bg-accent" : undefined} />
 }
 
 function VendorCorrespondence({ data, itemId, vendor, rfqId, refresh }: {
@@ -133,6 +130,7 @@ export default function ProjectSourcing({ data, item, rfqId, itemVendorId, vendo
   const hasApprovedSpec = data.revisions.some((revision) => revision.item_id === itemId && revision.approved_at)
   const matching = data.runs.find((run) => run.kind === "match_vendors" && (run.item_id ?? run.result?.item_id) === itemId)
   const matchingBusy = matching?.status === "queued" || matching?.status === "running"
+  const noMatches = matching?.status === "succeeded" && matching.result?.vendors?.length === 0
   const action = useProjectAction(refresh)
   const columns = useMemo(() => helper.columns([
     helper.accessor("subject", { header: "RFQ", meta: { rowHeader: true }, cell: ({ row }) => (
@@ -167,7 +165,7 @@ export default function ProjectSourcing({ data, item, rfqId, itemVendorId, vendo
   return (
     <section className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 className="text-lg font-semibold">{item ? "Vendor outreach" : "Unassigned RFQs"}</h2>
+        <h2 className="text-lg font-semibold">{item ? "Vendors" : "Unassigned RFQs"}</h2>
         {item && hasApprovedSpec && <Button size="sm" variant="outline" disabled={action.busy || matchingBusy}
           onClick={() => void action.run(async () => {
             await saveJson(projectRoot(projectId) + "/items/" + item.id + "/match-vendors", {})
@@ -175,11 +173,12 @@ export default function ProjectSourcing({ data, item, rfqId, itemVendorId, vendo
       </div>
       <ErrorNotice error={action.error || matching?.error || ""} />
       {item && !hasApprovedSpec && <p className="text-sm text-muted-foreground">Approve a spec revision to start vendor matching.</p>}
-      {item && matching && <p className="text-sm"><a className={linkClass} href={projectItemSectionPath(projectId, item.id, "activity")}>
-        View vendor matching activity
-      </a></p>}
+      {item && noMatches && <p role="status" className="text-sm text-muted-foreground">
+        No suppliers had enough evidence to match this spec. Search the rolodex to add an RFQ or run Find vendors again.
+      </p>}
       {item && (vendors.length ? <VendorTable projectId={projectId} itemId={item.id} vendors={vendors} />
-        : <p className="text-sm text-muted-foreground">No RFQs for this item yet.</p>)}
+        : !noMatches && !matchingBusy && <p className="text-sm text-muted-foreground">No RFQs for this item yet.</p>)}
+      {item && <VendorRanking data={data} item={item} refresh={refresh} />}
       {!item && (unassigned.length ? <DataTable label="Unassigned RFQs" rows={unassigned} columns={columns} rowId={(row) => String(row.id)} />
         : <p className="text-sm text-muted-foreground">No unassigned RFQs.</p>)}
       {item && <RfqForm key={vendorId} data={data} item={item} vendorId={vendorId} />}

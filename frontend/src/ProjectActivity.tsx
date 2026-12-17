@@ -15,6 +15,10 @@ const runLabels: Record<Run["kind"], string> = {
   match_vendors: "Vendor matching",
   extract_quote: "Quote extraction",
   analyze_reply: "Vendor reply review",
+  negotiate: "Negotiation",
+  vendor_reply: "Simulated reply",
+  regret: "Regret email",
+  draft_contract: "Contract drafting",
 }
 
 function RunCard({ data, itemId, run, refresh }: {
@@ -37,7 +41,7 @@ function RunCard({ data, itemId, run, refresh }: {
         {runLabels[run.kind]} · {run.status} · {timeLabel(run.created_at)}
       </summary>
       <ErrorNotice error={action.error || run.error || ""} />
-      {run.status === "failed" && <Button variant="outline" size="sm" disabled={action.busy}
+      {run.status === "failed" && run.kind !== "draft_contract" && <Button variant="outline" size="sm" disabled={action.busy}
         onClick={() => void action.run(async () => { await saveJson(url + "/retry", {}) })}>Retry run</Button>}
       {run.rfq_id && <a className={linkClass + " block text-sm"} href={associatedRfqPath(run.rfq_id)}>Open associated RFQ</a>}
       {run.result?.summary && <p className="text-sm whitespace-pre-wrap">{run.result.summary}</p>}
@@ -49,6 +53,9 @@ function RunCard({ data, itemId, run, refresh }: {
       {run.result?.vendors?.map((vendor) => (
         <section key={vendor.vendor_id} className="space-y-2 border-t border-border pt-3">
           <h4 className="font-medium">{vendor.company_name} · {vendor.contact_name}</h4>
+          {vendor.rfq_contact_email && vendor.rfq_contact_email !== vendor.contact_email && (
+            <p className="text-sm text-muted-foreground">Existing RFQ contact · {vendor.rfq_contact_email}</p>
+          )}
           {vendor.reason && <p className="text-sm">{vendor.reason}</p>}
           {vendor.preference_criteria && vendor.preference_criteria.length > 0 && (
             <p className="text-sm text-muted-foreground">Ranked within {vendor.capability_fit ?? "keyword"} matches using{" "}

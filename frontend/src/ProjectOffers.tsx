@@ -1,13 +1,16 @@
-import { useMemo, useState, type ReactNode } from "react"
+import { useEffect, useMemo, useState, type ReactNode } from "react"
 import DataTable, { dataColumns } from "@/components/DataTable"
 import { ErrorNotice, Field, linkClass, panelClass, selectClass, useProjectAction } from "@/components/ProjectControls"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
+import { usePersonas } from "@/persona"
+import { ContractLink, useProjectContracts } from "@/ProjectContracts"
+import ProjectDecision, { DecisionEvidence, EligibilityBadge } from "@/ProjectDecision"
 import { EvidenceLink } from "@/ProjectSpecs"
 import {
-  documentUrl, preferenceLabels, projectItemSectionPath, projectRoot, projectView, rfqPath, saveJson, timeLabel,
-  type Assessment, type Offer, type PreferenceCriterion, type QuoteProposal, type RfqDetail, type Workspace,
+  documentUrl, preferenceLabels, projectItemSectionPath, projectRoot, projectView, requestJson, rfqPath, saveJson, timeLabel,
+  type Assessment, type DecisionResponse, type Offer, type PreferenceCriterion, type QuoteProposal, type RfqDetail, type Workspace,
 } from "@/projectApi"
 import { quoteProposalAnchor } from "@/vendorOutreach"
 
@@ -243,155 +246,138 @@ function QuoteDetails({ data, detail, issue, scopedItemId, reviewHref, refresh }
 
 type ComparisonRow = { id: string; label: ReactNode; values: Record<number, ReactNode> }
 const helper = dataColumns<ComparisonRow>()
-const eligibilityLabels: Record<Offer["comparison"]["status"], string> = {
-  eligible: "Eligible to finalize",
-  awaiting_evidence: "Awaiting mandatory evidence",
-  unmet: "Mandatory deviation",
-  superseded: "Earlier offer",
-  stale: "Older spec revision",
+
+const quoteStatus: Record<Offer["comparison"]["status"], string> = {
+  eligible: "", awaiting_evidence: "Spec not confirmed yet", unmet: "Doesn't meet spec",
+  superseded: "Replaced by a newer quote", stale: "For an older spec", reply_review: "Newer reply to check",
 }
 
 function comparisonRows(offers: Offer[], data: Workspace): ComparisonRow[] {
   const projectId = data.project.id
-  const rows: ComparisonRow[] = [
-    { id: "eligibility", label: "Eligibility", values: Object.fromEntries(offers.map((offer) => [
-      offer.id, eligibilityLabels[offer.comparison.status],
-    ])) },
-    { id: "score", label: "Preference score", values: Object.fromEntries(offers.map((offer) => [
-      offer.id, offer.comparison.score === null ? "—" : offer.comparison.score.toFixed(1) + " / 100",
-    ])) },
-    ...criteria.map((criterion) => ({
+  return [
+    ...criteria.filter((criterion) => ["price", "delivery", "warranty"].includes(criterion)).map((criterion) => ({
       id: criterion,
       label: preferenceLabels[criterion],
       values: Object.fromEntries(offers.map((offer) => {
         const fact = offer.comparison.facts[criterion]
         const quoted = criterion === "price" ? [offer.currency, offer.price].filter(Boolean).join(" ")
           : criterion === "delivery" ? offer.lead_time : ""
-        return [offer.id, fact ? <div className="space-y-1">
-          <p>{fact.summary}</p>
-          <p className="text-xs text-muted-foreground">{fact.evidence}</p>
-        </div> : quoted ? <div className="space-y-1">
-          <p>{quoted}</p><p className="text-xs text-muted-foreground">Comparison term unconfirmed</p>
-        </div> : "Awaiting evidence"]
+        return [offer.id, <span className={criterion === "price" ? "tabular-nums" : undefined}>
+          {fact?.summary ?? (quoted || "—")}</span>]
       })),
     })),
-    { id: "evidence", label: "Quote evidence", values: Object.fromEntries(offers.map((offer) => [offer.id, (
-      <div key={offer.id} className="space-y-1">
-        {offer.message_id && <a className={linkClass} href={rfqPath(projectId, offer.rfq_id, offer.item_id) +
-          "#message-" + offer.message_id}>Vendor reply</a>}
-        {offer.document_version_id && <p><a className={linkClass} target="_blank" rel="noreferrer"
-          href={documentUrl(projectId, offer.document_version_id, offer.document_page)}>Quote PDF</a></p>}
-        {offer.excerpt && <p>“{offer.excerpt}”</p>}
-        {offer.notes && <p className="text-muted-foreground">{offer.notes}</p>}
-        {offer.selection_rationale && <p>Selection rationale · {offer.selection_rationale}</p>}
-      </div>
-    )])) },
+    { id: "source", label: "Quote", values: Object.fromEntries(offers.map((offer) => [offer.id, <div className="space-y-1">
+      {quoteStatus[offer.comparison.status] && <p className="text-muted-foreground">{quoteStatus[offer.comparison.status]}</p>}
+      {offer.message_id && <a className={linkClass} href={rfqPath(projectId, offer.rfq_id, offer.item_id) + "#message-" + offer.message_id}>
+        Vendor email</a>}
+      {offer.document_version_id && <p><a className={linkClass} target="_blank" rel="noreferrer"
+        href={documentUrl(projectId, offer.document_version_id, offer.document_page)}>Quote PDF</a></p>}
+    </div>])) },
   ]
-  for (const requirement of offers[0].requirements) {
-    rows.push({
-      id: requirement.id || requirement.text,
-      label: <div className="space-y-1"><p>{requirement.text}</p>
-        <p className="text-xs text-muted-foreground">{requirement.mandatory ? "Mandatory" : "Preference"}</p>
-        <EvidenceLink projectId={projectId} documents={data.documents} requirement={requirement} /></div>,
-      values: Object.fromEntries(offers.map((offer) => {
-        const assessment = offer.assessments.find((entry) => entry.requirement_id === requirement.id)
-        const mandatoryStatus = requirement.id ? offer.comparison.mandatory[requirement.id] : undefined
-        const status = mandatoryStatus === "met" || (!requirement.mandatory && assessment?.status === "meets") ? "Meets"
-          : mandatoryStatus === "unmet" || (!requirement.mandatory && assessment?.status === "deviation") ? "Deviation"
-            : "Awaiting evidence"
-        return [offer.id, <div key={offer.id} className="space-y-1">
-          <p className={status === "Deviation" ? "font-medium text-destructive" : "font-medium"}>
-            {status}
-          </p>
-          {assessment?.excerpt && <p>{assessment.excerpt}</p>}
-        </div>]
-      })),
-    })
-  }
-  return rows
 }
 
 export default function ProjectOffers({ data, itemId, refresh }: {
   data: Workspace; itemId?: number; refresh: () => Promise<void>
 }) {
-  const items = data.items.filter((item) => data.offers.some((offer) => offer.item_id === item.id))
+  const items = data.items
   const [selectedItemId, setSelectedItemId] = useState<number>()
   const [revisionId, setRevisionId] = useState<number>()
   const item = itemId ? data.items.find((entry) => entry.id === itemId)
     : items.find((entry) => entry.id === selectedItemId) ?? items[0]
-  const itemOffers = data.offers.filter((offer) => offer.item_id === item?.id)
+  const base = projectRoot(data.project.id)
+  const [decisionState, setDecisionState] = useState<{ url: string; result?: DecisionResponse; error?: string }>()
+  const decisionUrl = item && base + "/items/" + item.id + "/decision-package"
+  const activeDecision = decisionState?.url === decisionUrl ? decisionState : undefined
+  const decision = activeDecision?.result
+  const { current } = usePersonas()
+  const contracts = useProjectContracts(item && data.project.id, data)
+  const selection = contracts.error ? undefined : contracts.data?.items.find((entry) => entry.item_id === item?.id)
+  const recommendedId = decision?.decision.recommendation?.offer_id
+  useEffect(() => {
+    if (!decisionUrl) return
+    const controller = new AbortController()
+    requestJson<DecisionResponse>(decisionUrl, { signal: controller.signal }).then((result) => {
+      if (!controller.signal.aborted) setDecisionState({ url: decisionUrl, result })
+    }).catch((failure: unknown) => {
+      if (!controller.signal.aborted) setDecisionState({
+        url: decisionUrl, error: failure instanceof Error ? failure.message : "Could not load the decision package.",
+      })
+    })
+    return () => controller.abort()
+  }, [data, decisionUrl])
+  const itemOffers = decision?.offers ?? []
   const revisions = Array.from(new Map(itemOffers.map((offer) => [offer.revision_id, offer.revision_number])))
     .sort((left, right) => right[1] - left[1])
   const revision = revisions.find(([id]) => id === revisionId) ?? revisions[0]
-  const compared = useMemo(() => data.offers.filter((offer) => offer.item_id === item?.id && offer.revision_id === revision?.[0])
+  const compared = useMemo(() => (decision?.offers ?? []).filter((offer) => offer.revision_id === revision?.[0])
     .sort((left, right) => (right.comparison.score ?? -1) - (left.comparison.score ?? -1)
       || Number(left.comparison.status === "superseded") - Number(right.comparison.status === "superseded")),
-    [data.offers, item?.id, revision?.[0]])
+    [decision, revision?.[0]])
   const columns = useMemo(() => helper.columns([
-    helper.accessor("label", { header: "Comparison", meta: { rowHeader: true, cellClassName: "min-w-44 max-w-64" } }),
-    ...compared.map((offer) => helper.display({
-      id: String(offer.id),
-      header: offer.company_name + (offer.selected ? " · Finalized" : " · Offer " + offer.id),
-      meta: { cellClassName: "min-w-44 max-w-64" },
-      cell: ({ row }) => row.original.values[offer.id],
-    })),
-  ]), [compared])
+    // Render the label node itself: the default cell stringifies values, turning requirement labels into "[object Object]".
+    helper.accessor("label", { header: "Comparison", cell: ({ row }) => row.original.label,
+      meta: { rowHeader: true, cellClassName: "min-w-44 max-w-64" } }),
+    ...compared.map((offer) => {
+      const highlight = offer.id === recommendedId ? "leading-offer" : undefined
+      return helper.display({
+        id: String(offer.id),
+        header: offer.company_name + (offer.selected ? " · Approved" : " · Offer " + offer.id),
+        meta: { headerClassName: highlight, cellClassName: "min-w-44 max-w-64 " + (highlight ?? "") },
+        cell: ({ row }) => row.original.values[offer.id],
+      })
+    }),
+  ]), [compared, recommendedId])
   const action = useProjectAction(refresh)
-  const base = projectRoot(data.project.id)
   const latest = data.revisions.filter((entry) => entry.item_id === item?.id && entry.approved_at)
     .reduce((number, entry) => Math.max(number, entry.number), 0)
-  const eligible = compared.filter((offer) => offer.comparison.status === "eligible")
-  const [first, second] = eligible
-  const scored = first?.comparison.score != null
-  const recommended = scored && first.comparison.score !== second?.comparison.score ? first : undefined
-  const scoringCriteria = first?.comparison.criteria ?? []
+  // Quotes that miss a mandatory requirement can still be approved, with a reason: it's procurement's call.
+  const eligible = compared.filter((offer) => (offer.comparison.status === "eligible" || offer.comparison.status === "unmet") &&
+    !(selection && offer.selected && selection.return_to !== "procurement"))
   const policy = data.vendor_preferences
 
-  if (!item || !revision) {
-    return <p className="text-sm text-muted-foreground">Record an offer from an issued RFQ to compare quotes here.</p>
-  }
+  if (!item) return <p className="text-sm text-muted-foreground">Add an item to start comparing vendors.</p>
 
   return (
     <section className="space-y-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <h2 className="text-lg font-semibold">Quote comparison</h2>
-        {itemId === undefined && data.offers.some((offer) => offer.selected) &&
-          <Button variant="outline" asChild><a href={base + "/handoff"}>Download procurement pack</a></Button>}
-      </div>
-      <div className="grid gap-3 sm:max-w-xl sm:grid-cols-2">
-        {itemId === undefined && <Field label="Procurement item">
+      {itemId === undefined && <div className="flex flex-wrap items-start justify-between gap-3">
+        <Field label="Procurement item">
           <select className={selectClass} value={item.id} onChange={(event) => {
             setSelectedItemId(Number(event.target.value))
             setRevisionId(undefined)
           }}>{items.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}</select>
-        </Field>}
-        <Field label="Issued revision">
-          <select className={selectClass} value={revision[0]} onChange={(event) => setRevisionId(Number(event.target.value))}>
-            {revisions.map(([id, number]) => <option key={id} value={id}>Revision {number}</option>)}
-          </select>
         </Field>
-      </div>
-      {latest > revision[1] && <p className="text-sm text-muted-foreground">
-        These quotes cover revision {revision[1]}. The latest approved spec is revision {latest}.
+      </div>}
+      {activeDecision?.error && <div className="flex items-center gap-3">
+        <ErrorNotice error={activeDecision.error} />
+        <Button type="button" variant="outline" onClick={() => void refresh()}>Retry</Button>
+      </div>}
+      {!activeDecision && <p role="status" className="text-sm text-muted-foreground">Loading decision package…</p>}
+      {decision && <ProjectDecision decision={decision.decision} offers={decision.offers}
+        projectId={data.project.id} refresh={refresh} />}
+      <ErrorNotice error={contracts.error} />
+      {selection && <ContractLink contract={selection} />}
+      {selection && current?.id === "procurement" && eligible.length > 0 &&
+        <p className="text-sm text-muted-foreground">Approving another offer cancels this contract and creates a new request for Legal.</p>}
+      {decision && !revision && <p className="text-sm text-muted-foreground">
+        Record an offer from an issued RFQ to compare quotes here.
       </p>}
-      {eligible.length > 0 && <p className="text-sm">
-        {recommended ? <><strong>{recommended.company_name}</strong> has the highest preference score.</>
-          : scored ? "The leading offers are tied." : "There is insufficient comparable evidence for a recommendation."}
-        {scoringCriteria.length > 0 && <> Ranked on {scoringCriteria.map((key) => preferenceLabels[key].toLowerCase()).join(", ")}.</>}
-      </p>}
-      <details className="text-sm">
-        <summary className="cursor-pointer font-medium">Company preference weights</summary>
-        <p className="mt-2 text-muted-foreground">{policy.decision_count < policy.minimum_decisions
-          ? `Baseline weights · ${policy.decision_count} of ${policy.minimum_decisions} qualifying decisions`
-          : `Weights informed by ${policy.decision_count} qualifying decisions`}</p>
-        <dl className="mt-1 grid gap-x-6 sm:grid-cols-2 xl:grid-cols-3">
-          {criteria.map((key) => <div key={key} className="flex justify-between gap-2">
-            <dt>{preferenceLabels[key]}</dt><dd>{(100 * policy.weights[key]).toFixed(1)}%</dd>
-          </div>)}
-        </dl>
-      </details>
-      <DataTable label="Quote comparison" rows={comparisonRows(compared, data)} columns={columns} rowId={(row) => row.id} />
-      {eligible.length > 0 ? <form key={item.id + "-" + revision[0]} className={panelClass} onSubmit={(event) => {
+      {revision && <>
+        <h2 className="text-base font-semibold">Quotes</h2>
+        {revisions.length > 1 && <div className="sm:max-w-xs">
+          <Field label="Spec revision">
+            <select className={selectClass} value={revision[0]} onChange={(event) => setRevisionId(Number(event.target.value))}>
+              {revisions.map(([id, number]) => <option key={id} value={id}>Revision {number}</option>)}
+            </select>
+          </Field>
+        </div>}
+        {latest > revision[1] && <p className="text-sm text-muted-foreground">
+          These quotes are for revision {revision[1]}; the latest spec is revision {latest}.
+        </p>}
+        <DataTable label="Quote comparison" rows={comparisonRows(compared, data)} columns={columns} rowId={(row) => row.id} />
+      </>}
+      {current?.id === "procurement" && revision && eligible.length > 1 && <details className="text-sm">
+        <summary className="cursor-pointer text-muted-foreground">Approve a different vendor</summary>
+        <form key={item.id + "-" + revision[0]} className={panelClass + " mt-3"} onSubmit={(event) => {
         event.preventDefault()
         const form = event.currentTarget
         const fields = new FormData(form)
@@ -402,23 +388,18 @@ export default function ProjectOffers({ data, itemId, refresh }: {
           form.reset()
         })
       }}>
-        <h3 className="font-semibold">Finalize vendor selection</h3>
         <Field label="Offer">
           <select name="offer_id" className={selectClass} required>
             <option value="">Choose an offer</option>
-            {eligible.map((offer) => <option key={offer.id} value={offer.id}>{offer.company_name} · Offer {offer.id}</option>)}
+            {eligible.map((offer) => <option key={offer.id} value={offer.id}>
+              {offer.company_name}{offer.comparison.status === "unmet" ? " (doesn't meet spec)" : ""}</option>)}
           </select>
         </Field>
-        <Field label="Deciding criterion (optional)">
-          <select name="deciding_criterion" className={selectClass}>
-            <option value="">Choose a criterion</option>
-            {criteria.map((key) => <option key={key} value={key}>{preferenceLabels[key]}</option>)}
-          </select>
-        </Field>
-        <Field label="Selection rationale"><Textarea name="rationale" rows={3} maxLength={4000} required /></Field>
+        <Field label="Why this vendor"><Textarea name="rationale" rows={2} maxLength={4000} required /></Field>
         <ErrorNotice error={action.error} />
-        <Button type="submit" disabled={action.busy}>Finalize selection</Button>
-      </form> : <p className="text-sm text-muted-foreground">Finalization requires a current offer that meets every mandatory rule.</p>}
+        <Button type="submit" disabled={action.busy}>Approve vendor</Button>
+      </form>
+      </details>}
     </section>
   )
 }

@@ -1,5 +1,6 @@
 import base64
 from datetime import UTC, datetime
+from email.errors import HeaderParseError
 from email.headerregistry import Address
 from email.message import EmailMessage
 from email.policy import SMTP
@@ -62,8 +63,9 @@ def read_thread(thread_id: str, vendor_email: str, account: str) -> list[dict]:
                 continue
             payload = message["payload"]
             headers = {entry["name"].casefold(): entry["value"] for entry in payload.get("headers", [])}
+            # Skip absent headers: strict getaddresses returns [("", "")] for the whole list if any value is empty.
             participants.update(address.casefold() for _, address in getaddresses(
-                [headers.get(name, "") for name in ("from", "to", "cc", "bcc")]
+                [headers[name] for name in ("from", "to", "cc", "bcc") if headers.get(name)]
             ))
             senders = {address.casefold() for _, address in getaddresses([headers.get("from", "")])}
             result.append({
@@ -83,30 +85,37 @@ def read_thread(thread_id: str, vendor_email: str, account: str) -> list[dict]:
     return result
 
 
-def send_payload(delivery: dict, documents: list[dict], parent: dict | None) -> dict[str, str]:
+def send_payload(
+    delivery: dict, documents: list[dict], parent: dict | None, *, vendor_sender: str | None = None,
+) -> dict[str, str]:
     if sum(len(document["content"]) for document in documents) > MAX_ATTACHMENT_BYTES:
         raise HTTPException(status_code=413, detail="Gmail attachments must total 25 MB or less.")
     try:
         message = EmailMessage(policy=SMTP)
-        message["From"] = mailbox("GOOGLE_DEMO_EMAIL")
+        message["From"] = Address(addr_spec=vendor_sender) if vendor_sender else mailbox("GOOGLE_DEMO_EMAIL")
         message["To"] = Address(addr_spec=delivery["recipient"])
         message["Subject"] = parent["subject"] if parent else delivery["subject"]
         message["Message-ID"] = delivery["internet_message_id"]
         if parent:
             message["In-Reply-To"] = parent["internet_message_id"]
-            message["References"] = parent["internet_message_id"]
+            references = (parent.get("references") or "").split()
+            message["References"] = " ".join([*references, parent["internet_message_id"]])
+        if vendor_sender:
+            message["Auto-Submitted"] = "auto-replied"
         message.set_content(delivery["body"])
         for document in documents:
             message.add_attachment(document["content"], maintype="application", subtype="pdf", filename=document["filename"])
         raw = message.as_bytes()
-    except ValueError as error:
+    except (HeaderParseError, ValueError) as error:
         raise HTTPException(status_code=422, detail="Review the recipient, subject, and filenames before sending.") from error
     return {"raw": base64.urlsafe_b64encode(raw).decode("ascii")}
 
 
-def send_message(payload: dict[str, str]) -> dict:
+def send_message(payload: dict[str, str], *, vendor_mailbox: bool = False) -> dict:
     failure = "Gmail did not confirm delivery. The worker will check Sent for this message."
-    response = google_request("POST", f"{GMAIL_USER_URL}/messages/send", failure, payload=payload)
+    response = google_request(
+        "POST", f"{GMAIL_USER_URL}/messages/send", failure, payload=payload, vendor_mailbox=vendor_mailbox,
+    )
     try:
         sent = response.json()
         return {"provider_id": sent["id"], "thread_id": sent["threadId"]}
@@ -114,10 +123,15 @@ def send_message(payload: dict[str, str]) -> dict:
         raise HTTPException(status_code=502, detail=failure) from error
 
 
-def find_sent(internet_message_id: str) -> dict | None:
+def find_message(internet_message_id: str, *, vendor_mailbox: bool, sent_only: bool = False) -> dict | None:
+    query = f"rfc822msgid:{internet_message_id.strip('<>')}"
+    failure = "Could not find the buyer message in the demo vendor inbox."
+    if sent_only:
+        query = f"in:sent {query}"
+        failure = "Could not check Gmail Sent for this delivery."
     response = google_request(
-        "GET", f"{GMAIL_USER_URL}/messages", "Could not check Gmail Sent for this delivery.",
-        params={"q": f"in:sent rfc822msgid:{internet_message_id.strip('<>')}", "maxResults": "1"},
+        "GET", f"{GMAIL_USER_URL}/messages", failure,
+        params={"q": query, "maxResults": "1"}, vendor_mailbox=vendor_mailbox,
     )
     try:
         sent = next(iter(response.json().get("messages", [])), None)
@@ -126,6 +140,34 @@ def find_sent(internet_message_id: str) -> dict | None:
         return None
     except (KeyError, TypeError, ValueError) as error:
         raise HTTPException(status_code=502, detail="Gmail returned unreadable delivery results.") from error
+
+
+def find_sent(internet_message_id: str, *, vendor_mailbox: bool = False) -> dict | None:
+    return find_message(internet_message_id, vendor_mailbox=vendor_mailbox, sent_only=True)
+
+
+def require_send_as(alias: str) -> None:
+    response = google_request("GET", f"{GMAIL_USER_URL}/settings/sendAs", "Could not check Gmail Send mail as.")
+    try:
+        verified = any(row["sendAsEmail"].casefold() == alias and row.get("verificationStatus") == "accepted"
+                       for row in response.json()["sendAs"])
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        raise HTTPException(status_code=502, detail="Gmail returned unreadable Send mail as settings.") from error
+    if not verified:
+        raise HTTPException(status_code=503, detail="Verify the demo alias in Gmail's Send mail as settings.")
+
+
+def reply_parent(provider_id: str) -> dict:
+    response = google_request(
+        "GET", f"{GMAIL_USER_URL}/messages/{quote(provider_id, safe='')}", "Could not load the Gmail reply headers.",
+        params={"format": "metadata"},
+    )
+    try:
+        headers = {entry["name"].casefold(): entry["value"] for entry in response.json()["payload"]["headers"]}
+        return {"subject": headers["subject"], "internet_message_id": headers["message-id"],
+                "references": headers.get("references")}
+    except (KeyError, TypeError, ValueError) as error:
+        raise HTTPException(status_code=502, detail="Gmail returned unreadable reply headers.") from error
 
 
 def download_attachment(message_id: str, attachment_id: str) -> bytes:

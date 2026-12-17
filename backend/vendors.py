@@ -5,9 +5,9 @@ from typing import Annotated
 
 import psycopg
 from email_validator import EmailNotValidError, validate_email
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from openpyxl.cell.cell import ERROR_CODES
-from pydantic import BaseModel, ConfigDict, StringConstraints
+from pydantic import BaseModel, ConfigDict, StringConstraints, model_validator
 
 from agents.vendor_import import (
     FIELD_ALIASES,
@@ -20,6 +20,7 @@ from agents.vendor_import import (
     suggest_categories,
 )
 from backend import vendor_store
+from backend.personas import procurement_writes
 from backend.vendor_source import (
     MAX_DATA_ROWS,
     VendorSourceError,
@@ -29,9 +30,10 @@ from backend.vendor_source import (
     parse_drive_link,
     read_worksheet,
 )
-from backend.vendor_store import ClassificationCounts, ExtraField, ImportContact, Vendor
+from agents.vendor_profile import VendorProfile
+from backend.vendor_store import ClassificationCounts, ExtraField, ImportContact, StoredProfile, Vendor
 
-router = APIRouter(prefix="/api/vendors", tags=["Vendor rolodex"])
+router = APIRouter(prefix="/api/vendors", tags=["Vendor rolodex"], dependencies=[Depends(procurement_writes)])
 logger = logging.getLogger(__name__)
 MAX_ROW_ERRORS = 25
 MAX_CLASSIFICATION_GROUPS = 50
@@ -176,6 +178,7 @@ def import_vendors(request: ImportRequest) -> ImportResult:
         sheet = read_worksheet(download_workbook(source))
         prepared = prepare_contacts(sheet, map_headers(sheet.headers))
         added = vendor_store.insert_contacts(database_url, source, sheet.name, prepared.contacts)
+        vendor_store.sync_profiles(database_url, source.file_id)
     except WorkbookLimitError as error:
         raise HTTPException(status_code=413, detail=str(error)) from error
     except (VendorSourceError, HeaderMappingError) as error:
@@ -207,3 +210,26 @@ def import_vendors(request: ImportRequest) -> ImportResult:
         invalid=prepared.invalid_count, row_errors=prepared.row_errors,
         classification=classification, classification_notice=notice,
     )
+
+
+class ProfileInput(VendorProfile):
+    @model_validator(mode="after")
+    def band_in_order(self) -> "ProfileInput":
+        if (self.price_band_low is None) != (self.price_band_high is None):
+            raise ValueError("Enter both ends of the price band, or neither.")
+        if self.price_band_low is not None and self.price_band_low > self.price_band_high:
+            raise ValueError("The low end of the price band can't exceed the high end.")
+        return self
+
+
+@router.put("/{vendor_id}/profile")
+def save_vendor_profile(vendor_id: Annotated[int, Path(gt=0, le=2**63 - 1)], payload: ProfileInput) -> StoredProfile:
+    database_url = require_database_url()
+    try:
+        saved = vendor_store.save_profile(database_url, vendor_id, VendorProfile(**payload.model_dump()))
+    except psycopg.Error as error:
+        logger.warning("Vendor profile update failed (%s)", type(error).__name__)
+        raise HTTPException(status_code=503, detail="The vendor database is unavailable.") from error
+    if saved is None:
+        raise HTTPException(status_code=404, detail="Vendor not found.")
+    return saved

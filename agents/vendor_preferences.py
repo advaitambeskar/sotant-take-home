@@ -64,6 +64,8 @@ class DistanceFact(PreferenceInput):
 class Policy(PreferenceInput):
     version: Annotated[int, Field(gt=0)]
     baseline_weights: dict[Criterion, Annotated[float, Field(gt=0, allow_inf_nan=False)]]
+    # Order eligible vendors before RFQs by typical terms against item targets (agents/vendor_ranking.py).
+    commercial_weights: dict[Literal["price", "delivery", "warranty"], Annotated[float, Field(gt=0, allow_inf_nan=False)]]
     minimum_decisions: Annotated[int, Field(ge=1)]
     maximum_score_gap: Annotated[float, Field(ge=0, le=100)]
     step_percentage_points: Annotated[float, Field(gt=0, le=100)]
@@ -81,6 +83,8 @@ def load_policy() -> Policy:
     policy = Policy.model_validate_json(Path(__file__).with_suffix(".json").read_text(encoding="utf-8"))
     if set(policy.baseline_weights) != set(CRITERIA):
         raise ValueError("Set a baseline weight for every vendor preference.")
+    if set(policy.commercial_weights) != {"price", "delivery", "warranty"}:
+        raise ValueError("Set a commercial weight for price, delivery, and warranty.")
     policy.vendor_facts = {company_key(name): fact for name, fact in policy.vendor_facts.items()}
     policy.project_distances_km = {
         project_id: {company_key(name): fact for name, fact in distances.items()}

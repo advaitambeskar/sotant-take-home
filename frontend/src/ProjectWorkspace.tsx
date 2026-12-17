@@ -4,11 +4,14 @@ import { ErrorNotice, Field, linkClass, panelClass, useProjectAction } from "@/c
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
+import { ProjectDefaults } from "@/ItemTargets"
 import ProjectActivity from "@/ProjectActivity"
+import { currentPersonaId } from "@/persona"
+import ProjectContracts from "@/ProjectContracts"
 import ProjectOffers from "@/ProjectOffers"
 import ProjectSpecs from "@/ProjectSpecs"
 import {
-  projectItemPath, projectItemsPath, projectRoot, projectView, requestJson, rfqPath, rfqStatus,
+  isLocalMailbox, projectItemPath, projectItemsPath, projectRoot, projectView, requestJson, rfqPath, rfqStatus,
   saveJson, workspaceUrl, type itemSections, type Workspace,
 } from "@/projectApi"
 
@@ -27,13 +30,10 @@ function Overview({ data, refresh }: { data: Workspace; refresh: () => Promise<v
   const drafts = data.revisions.filter((entry) => !entry.approved_at)
   const rfqsWithWork = data.rfqs.filter((rfq) => !rfq.closed_at)
   const pending = data.runs.filter((run) => run.status === "queued" || run.status === "running" || run.status === "failed")
-  const hasHandoff = data.offers.some((offer) => offer.selected)
 
   return (
     <div className="space-y-5">
-      {hasHandoff && <Button size="sm" variant="outline" asChild>
-        <a href={projectRoot(project.id) + "/handoff"}>Download procurement pack</a>
-      </Button>}
+      <ProjectContracts projectId={project.id} watch={data} />
       <section className={panelClass}>
         <h2 className="text-lg font-semibold">Needs attention</h2>
         {!drafts.length && !rfqsWithWork.length && !pending.length &&
@@ -49,11 +49,12 @@ function Overview({ data, refresh }: { data: Workspace; refresh: () => Promise<v
               {rfq.company_name} · {rfq.subject}
             </a> <span className="text-muted-foreground">· {rfqStatus(rfq)}</span></li>
           ))}
-          {pending.length > 0 && <li><a className={linkClass} href={projectView(project.id, "activity")}>
+          {pending.length > 0 && currentPersonaId() === "director" && <li><a className={linkClass} href={projectView(project.id, "activity")}>
             {pending.length} pending or failed pipeline {pending.length === 1 ? "run" : "runs"}
           </a></li>}
         </ul>
       </section>
+      <ProjectDefaults project={project} refresh={refresh} />
       <details className={panelClass}>
         <summary className="cursor-pointer font-medium">Edit project details</summary>
         <form className="space-y-3" onSubmit={(event) => {
@@ -84,9 +85,11 @@ export default function ProjectWorkspace({ projectId, itemsRoute, itemId, itemVi
   const requestId = useRef(0)
   const running = Boolean(data?.runs.some((run) => run.status === "queued" || run.status === "running") ||
     data?.rfqs.some((rfq) => rfq.sending))
+  const demoPending = data?.rfqs.some((rfq) => !rfq.closed_at && isLocalMailbox(rfq.contact_email) &&
+    (rfq.sending || (rfq.awaiting_reply && !rfq.replied_at))) ?? false
   const monitoring = data?.rfqs.some((rfq) => rfq.gmail_thread_id && !rfq.closed_at) ?? false
   const item = data?.items.find((entry) => entry.id === itemId)
-  const links: { id: string; label: string; href: string }[] = sections.map(({ id, label }) => ({ id, label,
+  const links: { id: string; label: string; href: string }[] = sections.filter(({ id }) => id !== "activity" || currentPersonaId() === "director").map(({ id, label }) => ({ id, label,
     href: id === "items" ? projectItemsPath(projectId) : projectView(projectId, id),
   }))
   if (view === "rfqs" || data?.rfqs.some((rfq) => !rfq.item_ids?.length)) {
@@ -120,14 +123,14 @@ export default function ProjectWorkspace({ projectId, itemsRoute, itemId, itemVi
   }, [load])
 
   useEffect(() => {
-    if (!running && !monitoring) return
+    if (!running && !monitoring && !demoPending) return
     const controller = new AbortController()
-    const interval = window.setInterval(() => void load(controller.signal), running ? 2500 : 15000)
+    const interval = window.setInterval(() => void load(controller.signal), demoPending ? 1000 : running ? 2500 : 15000)
     return () => {
       controller.abort()
       window.clearInterval(interval)
     }
-  }, [load, running, monitoring])
+  }, [load, running, monitoring, demoPending])
 
   return (
     <>

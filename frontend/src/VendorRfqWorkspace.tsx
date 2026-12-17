@@ -1,12 +1,14 @@
 import { ArrowLeft, Building2, Clock3, Download, Ellipsis, Eye, FileText, Mail, Paperclip } from "lucide-react"
 import { Dialog, DropdownMenu, Tabs } from "radix-ui"
-import { useState, type ReactNode } from "react"
+import { useEffect, useState, type ReactNode } from "react"
 import { linkClass, selectClass } from "@/components/ProjectControls"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { Textarea } from "@/components/ui/textarea"
+import { currentPersonaId } from "@/persona"
 import {
-  documentDownloadUrl, documentUrl, itemVendorPath, projectItemSectionPath,
-  type DocumentVersion, type Draft, type Item, type RfqDetail, type Workspace,
+  documentDownloadUrl, documentUrl, itemVendorPath, projectItemSectionPath, projectRoot, requestJson, saveJson,
+  type DecisionResponse, type DocumentVersion, type Draft, type Item, type RfqDetail, type Workspace,
 } from "@/projectApi"
 import { outreachStatus, type VendorOutreach } from "@/vendorOutreach"
 
@@ -86,7 +88,7 @@ export function RfqAttachmentPicker({ available, disabled, add }: {
       </Dialog.Trigger>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-foreground/50" />
-        <Dialog.Content className="surface fixed top-1/2 left-1/2 z-50 max-h-[90dvh] w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 space-y-4 overflow-y-auto p-5 text-foreground shadow-lg">
+        <Dialog.Content className="floating-surface fixed top-1/2 left-1/2 z-50 max-h-[90dvh] w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 space-y-4 overflow-y-auto rounded-panel p-5 text-foreground">
           <div>
             <Dialog.Title className="text-lg font-semibold">Add an attachment</Dialog.Title>
             <Dialog.Description className="mt-1 text-sm text-muted-foreground">Choose saved PDF versions from this project.</Dialog.Description>
@@ -122,6 +124,78 @@ export function RfqAttachmentPicker({ available, disabled, add }: {
   )
 }
 
+const blockedReasons: Record<string, string> = {
+  awaiting_evidence: "Confirm every mandatory requirement with evidence first.",
+  superseded: "This vendor has a newer quote to review.",
+  stale: "This quote covers an older spec revision.",
+  reply_review: "Review the newer replies and record the current quote first.",
+}
+
+// Approve this vendor's quote from its RFQ page: one click when it's the recommendation, otherwise with a rationale.
+function ApproveVendor({ projectId, itemId, rfqId }: { projectId: number; itemId: number; rfqId: number }) {
+  const url = projectRoot(projectId) + "/items/" + itemId + "/decision-package"
+  const [decision, setDecision] = useState<DecisionResponse>()
+  const [open, setOpen] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string>()
+  const load = () => requestJson<DecisionResponse>(url).then(setDecision).catch(() => setDecision(undefined))
+  useEffect(() => { void load() }, [url])
+  const offers = decision?.offers.filter((offer) => offer.rfq_id === rfqId) ?? []
+  const offer = offers.find((entry) => entry.selected) ?? offers.find((entry) => entry.comparison.status === "eligible") ?? offers[0]
+  const recommended = offer && decision?.decision.recommendation?.offer_id === offer.id
+  const blocked = currentPersonaId() !== "procurement" ? "Only the procurement officer can approve vendors."
+    : !decision ? "Loading quotes…"
+      : !offer ? "No quote recorded from this vendor yet."
+        : offer.selected ? "This vendor is approved."
+          : blockedReasons[offer.comparison.status]
+  const approve = async (body: Record<string, unknown>) => {
+    if (!offer) return
+    setBusy(true)
+    setError(undefined)
+    try {
+      await saveJson(projectRoot(projectId) + "/offers/" + offer.id + "/select", body)
+      setOpen(false)
+      await load()
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Could not approve this vendor.")
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <div className="flex max-w-56 flex-col items-end gap-1 text-right">
+      <Button disabled={busy || Boolean(blocked)} aria-describedby="rfq-approve-reason" onClick={() => {
+        if (recommended) void approve({ decision_token: decision?.decision.token })
+        else setOpen(true)
+      }}>Approve vendor</Button>
+      {(error || blocked) && <p id="rfq-approve-reason" className="text-xs text-muted-foreground">{error ?? blocked}</p>}
+      <Dialog.Root open={open} onOpenChange={setOpen}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 z-40 bg-foreground/50" />
+          <Dialog.Content className="floating-surface fixed top-1/2 left-1/2 z-50 w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 space-y-4 rounded-panel p-5 text-left text-foreground">
+            <Dialog.Title className="text-lg font-semibold">Approve this vendor</Dialog.Title>
+            <Dialog.Description className="text-sm text-muted-foreground">
+              {offer?.comparison.status === "unmet" ? "This quote doesn't meet a mandatory requirement."
+                : "This quote isn't the recommended one."} Say why you're choosing it.
+            </Dialog.Description>
+            <form className="space-y-3" onSubmit={(event) => {
+              event.preventDefault()
+              void approve({ rationale: new FormData(event.currentTarget).get("rationale") })
+            }}>
+              <Textarea name="rationale" rows={3} maxLength={4000} required aria-label="Selection rationale" />
+              {error && <p className="text-sm text-destructive">{error}</p>}
+              <div className="flex justify-end gap-2">
+                <Dialog.Close asChild><Button type="button" variant="outline">Cancel</Button></Dialog.Close>
+                <Button type="submit" disabled={busy}>Approve vendor</Button>
+              </div>
+            </form>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+    </div>
+  )
+}
+
 export default function VendorRfqWorkspace({
   data, detail, item, vendor, draft, tab, setTab, panels, statusNote, toggleClosed, toggleBusy,
 }: {
@@ -133,7 +207,7 @@ export default function VendorRfqWorkspace({
   const { rfq } = detail
   const back = projectItemSectionPath(projectId, item.id, "rfqs")
   const latest = data.revisions.find((entry) => entry.item_id === item.id && entry.approved_at)
-  const specItems = draft && draft.kind !== "reply_follow_up" ? draft.input.items
+  const specItems = draft && (draft.kind === "rfq_draft" || draft.kind === "follow_up") ? draft.input.items
     : (detail.issues.find((issue) => issue.items.some((entry) => entry.item_id === item.id))?.items
       ?? (latest ? [{ ...latest, revision_id: latest.id }] : []))
   const files = rfqSpecFiles(data, specItems)
@@ -157,6 +231,7 @@ export default function VendorRfqWorkspace({
           </div>
           <p className="mt-1 text-sm text-muted-foreground wrap-anywhere">{rfq.subject}</p>
         </div>
+        <ApproveVendor projectId={projectId} itemId={item.id} rfqId={rfq.id} />
         <DropdownMenu.Root>
           <DropdownMenu.Trigger asChild>
             <Button variant="outline" size="icon-sm" aria-label="RFQ actions"><Ellipsis aria-hidden="true" /></Button>

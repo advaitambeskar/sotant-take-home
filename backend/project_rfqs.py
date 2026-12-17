@@ -1,19 +1,24 @@
 from datetime import date
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, HTTPException, Path, Query
+from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from psycopg import Connection
 from psycopg.types.json import Jsonb
 from pydantic import AwareDatetime, Field, StringConstraints
 
 from backend import project_mail as mail
+from backend import project_negotiations as negotiations
 from backend import project_outreach as outreach
 from backend import project_sourcing as sourcing
 from backend import project_store as store
+from backend import vendor_simulator as simulator
 from backend.project_documents import MAX_PDF_BYTES, save_pdf
+from backend.personas import procurement_writes
 from backend.projects import Db, EditVersion, Id, Input, RecordId, ShortText, Title
 
-router = APIRouter(prefix="/api/projects/{project_id}", tags=["Project RFQs"])
+router = APIRouter(
+    prefix="/api/projects/{project_id}", tags=["Project RFQs"], dependencies=[Depends(procurement_writes)],
+)
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60_000)]
 
 
@@ -77,7 +82,8 @@ def create_rfq(project_id: Id, payload: RfqInput, db: Db) -> dict:
 
 @router.get("/rfqs/{rfq_id}")
 def get_rfq(project_id: Id, rfq_id: Id, db: Db) -> dict:
-    return sourcing.rfq_detail(db, sourcing.rfq(db, project_id, rfq_id))
+    return {**sourcing.rfq_detail(db, sourcing.rfq(db, project_id, rfq_id)),
+            "negotiations": negotiations.for_rfq(db, rfq_id)}
 
 
 @router.patch("/rfqs/{rfq_id}")
@@ -90,12 +96,16 @@ def update_rfq(project_id: Id, rfq_id: Id, payload: RfqStatus, db: Db) -> dict:
     """, (payload.closed, rfq_id)).fetchone()
     if payload.closed:
         db.execute("""
+            UPDATE project_demo_replies SET status = 'cancelled' WHERE rfq_id = %s AND status = 'queued'
+        """, (rfq_id,))
+        db.execute("""
             UPDATE project_drafts SET status = 'superseded', edit_version = edit_version + 1
             WHERE rfq_id = %s AND status = 'ready'
         """, (rfq_id,))
         db.execute("""
             UPDATE project_runs SET status = 'superseded', lease_until = NULL, finished_at = now()
-            WHERE rfq_id = %s AND kind IN ('follow_up', 'rfq_draft') AND status IN ('queued', 'running', 'failed')
+            WHERE rfq_id = %s AND kind IN ('follow_up', 'rfq_draft', 'negotiate', 'vendor_reply')
+              AND status IN ('queued', 'running', 'failed')
         """, (rfq_id,))
     else:
         sourcing.queue_followup(db, project_id, rfq_id)
@@ -150,7 +160,7 @@ def edit_draft(project_id: Id, draft_id: Id, payload: DraftEdit, db: Db) -> dict
         raise HTTPException(status_code=409, detail="An item specification changed. Review the latest draft.")
     supplemental_ids = draft["supplemental_document_version_ids"]
     if payload.supplemental_document_version_ids is not None:
-        specs = [] if draft["kind"] == "reply_follow_up" else sourcing.approved_specs(
+        specs = [] if draft["kind"] in ("reply_follow_up", "negotiation", "regret") else sourcing.approved_specs(
             db, project_id, [item["revision_id"] for item in draft["input"]["items"]],
         )
         supplemental_ids, _ = outreach.draft_attachments(db, project_id, specs, payload.supplemental_document_version_ids)
@@ -180,7 +190,7 @@ def draft_sent(project_id: Id, draft_id: Id, payload: SentDraftInput, db: Db) ->
     editable_draft(db, project_id, draft_id, payload.edit_version)
     if not sourcing.draft_is_current(db, draft):
         raise HTTPException(status_code=409, detail="An item specification changed. Record the revisions you actually sent in RFQ history.")
-    if draft["kind"] == "reply_follow_up":
+    if draft["kind"] in ("reply_follow_up", "negotiation", "regret"):
         raise HTTPException(status_code=409, detail="Send this clarification via Gmail or log the correspondence.")
     record = sourcing.rfq(db, project_id, draft["rfq_id"])
     issue = sourcing.record_issue(
@@ -194,17 +204,49 @@ def draft_sent(project_id: Id, draft_id: Id, payload: SentDraftInput, db: Db) ->
 
 @router.post("/drafts/{draft_id}/send", status_code=202)
 def send_draft(project_id: Id, draft_id: Id, payload: EditVersion, db: Db) -> dict:
-    account = mail.gmail_account()
     store.project(db, project_id, lock=True)
+    return send(db, project_id, draft_id, payload.edit_version)
+
+
+@router.post("/items/{item_id}/send-drafts", status_code=202)
+def send_item_drafts(project_id: Id, item_id: Id, db: Db) -> dict:
+    """Approve and send every ready RFQ draft for the item. A draft that can't be sent is reported, not fatal."""
+    store.project(db, project_id, lock=True)
+    store.item(db, project_id, item_id)
+    drafts = db.execute("""
+        SELECT d.id, d.edit_version, r.id AS rfq_id, v.company_name FROM project_drafts d
+        JOIN project_rfqs r ON r.id = d.rfq_id JOIN vendors v ON v.id = r.vendor_id
+        WHERE r.project_id = %s AND (r.outreach_item_id = %s OR r.item_id = %s)
+          AND d.kind = 'rfq_draft' AND d.status = 'ready' AND r.closed_at IS NULL
+        ORDER BY d.id
+    """, (project_id, item_id, item_id)).fetchall()
+    queued, skipped = [], []
+    for draft in drafts:
+        try:
+            with db.transaction():
+                queued.append({**send(db, project_id, draft["id"], draft["edit_version"]),
+                               "draft_id": draft["id"], "rfq_id": draft["rfq_id"]})
+        except HTTPException as failure:
+            skipped.append({"draft_id": draft["id"], "rfq_id": draft["rfq_id"], "company_name": draft["company_name"],
+                            "reason": str(failure.detail)})
+    return {"queued": queued, "skipped": skipped}
+
+
+def send(db: Connection, project_id: int, draft_id: int, edit_version: int, account: str | None = None) -> dict:
     draft = sourcing.draft(db, project_id, draft_id)
     delivery = db.execute("SELECT id, status FROM project_deliveries WHERE draft_id = %s", (draft_id,)).fetchone()
     if delivery and delivery["status"] in ("queued", "sending", "sent"):
         return delivery
-    editable_draft(db, project_id, draft_id, payload.edit_version)
+    editable_draft(db, project_id, draft_id, edit_version)
     record = sourcing.rfq(db, project_id, draft["rfq_id"])
     if record["closed_at"] or not sourcing.draft_is_current(db, draft):
         raise HTTPException(status_code=409, detail="Reload the RFQ and review its current draft before sending.")
-    if record["gmail_account"] and record["gmail_account"] != account:
+    local = simulator.is_local(record)
+    if local:
+        account = ""
+    elif account is None:
+        account = mail.gmail_account()
+    if not local and record["gmail_account"] and record["gmail_account"] != account:
         raise HTTPException(status_code=409, detail="Connect the Gmail account linked to this RFQ.")
     if db.execute("""
         SELECT id FROM project_deliveries WHERE rfq_id = %s AND status IN ('queued', 'sending')
@@ -214,12 +256,15 @@ def send_draft(project_id: Id, draft_id: Id, payload: EditVersion, db: Db) -> di
         raise HTTPException(status_code=409, detail="This delivery was cancelled. Generate a current draft.")
     items = draft["input"]["items"]
     specs = []
-    if draft["kind"] != "reply_follow_up":
+    if draft["kind"] not in ("reply_follow_up", "negotiation", "regret"):
         specs = sourcing.approved_specs(db, project_id, [item["revision_id"] for item in items])
         items = specs
     _, attachment_ids = outreach.draft_attachments(db, project_id, specs, draft["supplemental_document_version_ids"])
-    return outreach.queue_delivery(db, record, account=account, subject=draft["subject"], body=draft["body"],
-                                   items=items, draft_id=draft_id, attachment_version_ids=attachment_ids)
+    queued = outreach.queue_delivery(db, record, account=account, subject=draft["subject"], body=draft["body"],
+                                     items=items, draft_id=draft_id, attachment_version_ids=attachment_ids)
+    if draft["kind"] == "negotiation":
+        negotiations.on_draft_queued(db, draft)
+    return queued
 
 
 @router.post("/rfqs/{rfq_id}/messages", status_code=201)

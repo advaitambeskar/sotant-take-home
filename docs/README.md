@@ -4,3 +4,8 @@ These notes capture the GMT sales conversation and the procurement workflow sket
 
 - [Discovery notes](procurement-discovery.md)
 - [Proposed application workflow](procurement-workflow.md)
+- [Implementation plan](implementation-plan.md): the five-phase build from spec upload to signed contract, exported from the shared plan doc
+
+Design:
+
+- [Frosted mint UI spec](frosted-mint-ui.md): planned translucent restyle of the frontend

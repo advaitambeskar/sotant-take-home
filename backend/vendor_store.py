@@ -1,4 +1,5 @@
 from collections.abc import Iterator
+from datetime import datetime
 from contextlib import contextmanager
 from typing import Literal
 
@@ -7,7 +8,10 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel
 
+from agents.vendor_profile import VendorProfile, merge_profiles, profile_from_fields
 from backend.vendor_source import CellValue, DriveSource
+
+ProfileSource = Literal["seed", "import", "manual"]
 
 
 class ExtraField(BaseModel):
@@ -29,12 +33,18 @@ class ImportContact(ContactFields):
     email_key: str
 
 
+class StoredProfile(VendorProfile):
+    source: ProfileSource
+    updated_at: datetime
+
+
 class Vendor(ContactFields):
     id: int
     source_url: str
     source_sheet: str
     suggested_category: str | None
     classification_status: Literal["pending", "suggested", "no_suggestion"]
+    profile: StoredProfile | None = None
 
 
 class ClassificationCounts(BaseModel):
@@ -77,6 +87,53 @@ def initialize(database_url: str) -> None:
             CREATE INDEX IF NOT EXISTS vendors_source_classification_idx
             ON vendors (source_file_id, classification_status, id)
         """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS suppliers (
+                id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                company_key TEXT NOT NULL UNIQUE
+            );
+            CREATE OR REPLACE FUNCTION supplier_company_key(company_name TEXT) RETURNS TEXT
+                LANGUAGE sql IMMUTABLE STRICT AS $$
+                SELECT encode(sha256(convert_to(lower(btrim(regexp_replace(company_name, '[[:space:]]+', ' ', 'g'))), 'UTF8')), 'hex')
+            $$;
+            ALTER TABLE vendors ADD COLUMN IF NOT EXISTS supplier_id BIGINT REFERENCES suppliers(id);
+            INSERT INTO suppliers (company_key)
+                SELECT DISTINCT supplier_company_key(company_name) FROM vendors WHERE supplier_id IS NULL
+                ON CONFLICT (company_key) DO NOTHING;
+            UPDATE vendors v SET supplier_id = s.id FROM suppliers s
+                WHERE v.supplier_id IS NULL AND s.company_key = supplier_company_key(v.company_name);
+            CREATE OR REPLACE FUNCTION assign_vendor_supplier() RETURNS trigger LANGUAGE plpgsql AS $$
+            DECLARE
+                normalized_name TEXT := supplier_company_key(NEW.company_name);
+            BEGIN
+                SELECT id INTO NEW.supplier_id FROM suppliers WHERE company_key = normalized_name;
+                IF NEW.supplier_id IS NULL THEN
+                    INSERT INTO suppliers (company_key) VALUES (normalized_name)
+                        ON CONFLICT (company_key) DO NOTHING;
+                    SELECT id INTO NEW.supplier_id FROM suppliers WHERE company_key = normalized_name;
+                END IF;
+                RETURN NEW;
+            END;
+            $$;
+            CREATE OR REPLACE TRIGGER vendor_supplier
+                BEFORE INSERT OR UPDATE OF company_name ON vendors
+                FOR EACH ROW EXECUTE FUNCTION assign_vendor_supplier();
+            ALTER TABLE vendors ALTER COLUMN supplier_id SET NOT NULL;
+            CREATE INDEX IF NOT EXISTS vendors_supplier_idx ON vendors (supplier_id);
+            CREATE TABLE IF NOT EXISTS vendor_profiles (
+                supplier_id BIGINT PRIMARY KEY REFERENCES suppliers(id),
+                capabilities TEXT NOT NULL DEFAULT '',
+                certifications JSONB NOT NULL DEFAULT '[]',
+                price_band_low NUMERIC(18, 2) CHECK (price_band_low >= 0),
+                price_band_high NUMERIC(18, 2) CHECK (price_band_high >= price_band_low),
+                currency TEXT NOT NULL DEFAULT 'GBP',
+                warranty_months INTEGER CHECK (warranty_months >= 0),
+                lead_time_days INTEGER CHECK (lead_time_days >= 0),
+                region TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL CHECK (source IN ('seed', 'import', 'manual')),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            );
+        """)
 
 
 def insert_contacts(
@@ -85,7 +142,7 @@ def insert_contacts(
     if not contacts:
         return 0
 
-    # A consistent key order prevents overlapping imports from acquiring conflicting locks in reverse.
+    # Register supplier names before inserting contacts so imports keep the existing email lock order.
     ordered = sorted(contacts, key=lambda contact: contact.email_key)
     values = (
         (
@@ -96,6 +153,11 @@ def insert_contacts(
         for contact in ordered
     )
     with connect(database_url) as connection, connection.cursor() as cursor:
+        cursor.execute("""
+            INSERT INTO suppliers (company_key)
+            SELECT DISTINCT supplier_company_key(name) FROM unnest(%s::text[]) AS names(name)
+            ORDER BY 1 ON CONFLICT (company_key) DO NOTHING
+        """, ([contact.company_name for contact in ordered],))
         cursor.executemany(
             """
             INSERT INTO vendors (
@@ -110,19 +172,72 @@ def insert_contacts(
         return cursor.rowcount
 
 
+PROFILE_COLUMNS = (
+    "capabilities", "certifications", "price_band_low", "price_band_high", "currency", "warranty_months",
+    "lead_time_days", "region",
+)
+
+
 def list_contacts(database_url: str, before_id: int | None, limit: int) -> list[Vendor]:
     with connect(database_url) as connection:
         rows = connection.execute(
             """
-            SELECT id, name, company_name, contact_email, category, extra_fields,
-                   source_url, source_sheet, source_row, suggested_category, classification_status
-            FROM vendors
-            WHERE (%s::bigint IS NULL OR id < %s)
-            ORDER BY id DESC LIMIT %s
+            SELECT v.id, v.name, v.company_name, v.contact_email, v.category, v.extra_fields,
+                   v.source_url, v.source_sheet, v.source_row, v.suggested_category, v.classification_status,
+                   CASE WHEN p.supplier_id IS NOT NULL THEN to_jsonb(p) - 'supplier_id' END AS profile
+            FROM vendors v LEFT JOIN vendor_profiles p ON p.supplier_id = v.supplier_id
+            WHERE (%s::bigint IS NULL OR v.id < %s)
+            ORDER BY v.id DESC LIMIT %s
             """,
             (before_id, before_id, limit),
         ).fetchall()
     return [Vendor.model_validate(row) for row in rows]
+
+
+def _upsert_profile(
+    connection: psycopg.Connection, supplier_id: int, profile: VendorProfile, source: ProfileSource,
+) -> dict | None:
+    values = profile.model_dump()
+    values["certifications"] = Jsonb(values["certifications"])
+    return connection.execute(
+        f"""
+        INSERT INTO vendor_profiles (supplier_id, {", ".join(PROFILE_COLUMNS)}, source)
+        VALUES (%s, {", ".join(["%s"] * len(PROFILE_COLUMNS))}, %s)
+        ON CONFLICT (supplier_id) DO UPDATE SET
+            {", ".join(f"{column} = EXCLUDED.{column}" for column in PROFILE_COLUMNS)},
+            source = EXCLUDED.source, updated_at = now()
+        WHERE vendor_profiles.source <> 'manual' OR EXCLUDED.source = 'manual'
+        RETURNING *
+        """,
+        (supplier_id, *(values[column] for column in PROFILE_COLUMNS), source),
+    ).fetchone()
+
+
+def sync_profiles(database_url: str, file_id: str, source: ProfileSource = "import") -> int:
+    """Derive one profile per supplier from a source file's columns. Manual edits are never overwritten."""
+    with connect(database_url) as connection:
+        rows = connection.execute(
+            "SELECT supplier_id, extra_fields FROM vendors WHERE source_file_id = %s ORDER BY id", (file_id,),
+        ).fetchall()
+        by_supplier: dict[int, list[VendorProfile]] = {}
+        for row in rows:
+            by_supplier.setdefault(row["supplier_id"], []).append(
+                profile_from_fields((field["header"], field["value"]) for field in row["extra_fields"]))
+        saved = 0
+        for supplier_id, profiles in sorted(by_supplier.items()):
+            profile = merge_profiles(profiles)
+            if not profile.is_empty() and _upsert_profile(connection, supplier_id, profile, source):
+                saved += 1
+        return saved
+
+
+def save_profile(database_url: str, vendor_id: int, profile: VendorProfile) -> StoredProfile | None:
+    with connect(database_url) as connection:
+        vendor = connection.execute("SELECT supplier_id FROM vendors WHERE id = %s", (vendor_id,)).fetchone()
+        if vendor is None:
+            return None
+        row = _upsert_profile(connection, vendor["supplier_id"], profile, "manual")
+    return StoredProfile.model_validate({key: value for key, value in row.items() if key != "supplier_id"})
 
 
 @contextmanager

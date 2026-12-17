@@ -2,7 +2,7 @@ import { createColumnHelper, metaHelper, tableFeatures, useTable, type ColumnDef
 import { cn } from "@/lib/utils"
 
 const features = tableFeatures({
-  columnMeta: metaHelper<{ rowHeader?: boolean; cellClassName?: string }>(),
+  columnMeta: metaHelper<{ rowHeader?: boolean; headerClassName?: string; cellClassName?: string }>(),
 })
 
 export function dataColumns<T extends RowData>() {
@@ -20,11 +20,12 @@ export default function DataTable<T extends RowData>({ label, rows, columns, row
   return (
     <div className="surface overflow-x-auto">
       <table aria-label={label} className="w-full text-left text-sm">
-        <thead className="border-b border-border bg-secondary text-muted-foreground">
+        <thead className="glass-subtle border-b border-border text-xs tracking-[0.04em] text-muted-foreground uppercase">
           {table.getHeaderGroups().map((group) => (
             <tr key={group.id}>
               {group.headers.map((header) => (
-                <th key={header.id} scope="col" className="px-4 py-3 font-medium">
+                <th key={header.id} scope="col"
+                  className={cn("px-4 py-3 font-semibold", header.column.columnDef.meta?.headerClassName)}>
                   {header.isPlaceholder ? null : <table.FlexRender header={header} />}
                 </th>
               ))}
@@ -33,13 +34,13 @@ export default function DataTable<T extends RowData>({ label, rows, columns, row
         </thead>
         <tbody className="divide-y divide-border">
           {table.getRowModel().rows.map((row) => (
-            <tr key={row.id} className={cn("align-top", rowClassName?.(row.original))}>
+            <tr key={row.id} className={cn("data-row align-top transition-[background-color] duration-100 hover:bg-glass-hover", rowClassName?.(row.original))}>
               {row.getAllCells().map((cell) => {
                 const { rowHeader, cellClassName } = cell.column.columnDef.meta ?? {}
                 const Cell = rowHeader ? "th" : "td"
                 return (
                   <Cell key={cell.id} scope={rowHeader ? "row" : undefined}
-                    className={cn("px-4 py-3 wrap-anywhere", rowHeader && "font-medium", cellClassName)}>
+                    className={cn("px-4 py-3 wrap-anywhere", rowHeader && "font-semibold", cellClassName)}>
                     <table.FlexRender cell={cell} />
                   </Cell>
                 )

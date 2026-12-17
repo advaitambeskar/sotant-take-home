@@ -142,14 +142,17 @@ def add_to_shortlist(project_id: Id, ranking_id: Id, db: Db) -> dict:
     row = ranking_row(db, project_id, ranking_id)
     if row["status"] == "shortlisted":
         return latest(db, project_id, row["item_id"])
-    if row["status"] != "eligible":
-        raise HTTPException(status_code=409, detail="A disqualified vendor can't be shortlisted.")
+    if row["status"] not in ("eligible", "disqualified"):
+        raise HTTPException(status_code=409, detail="This vendor can't be shortlisted.")
     count = db.execute("SELECT count(*) AS total FROM match_rankings WHERE run_id = %s AND status = 'shortlisted'",
                        (row["run_id"],)).fetchone()["total"]
     if count >= SHORTLIST_SIZE:
         raise HTTPException(status_code=409, detail=f"The shortlist has {SHORTLIST_SIZE} vendors. Remove one first.")
     entry = next((vendor for vendor in row["result"].get("eligible", []) if vendor["supplier_id"] == row["supplier_id"]),
                  None)
+    if entry is None and row["status"] == "disqualified":
+        # Procurement chose to ask a vendor whose profile misses a requirement: the RFQ goes out as usual.
+        entry = {"supplier_id": row["supplier_id"], "open_mandatory_requirements": []}
     if entry is None:
         raise HTTPException(status_code=409, detail="Run Find vendors again to shortlist this vendor.")
     db.execute("UPDATE match_rankings SET status = 'shortlisted', manual = true WHERE id = %s", (ranking_id,))

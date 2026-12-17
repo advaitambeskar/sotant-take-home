@@ -126,7 +126,6 @@ export function RfqAttachmentPicker({ available, disabled, add }: {
 
 const blockedReasons: Record<string, string> = {
   awaiting_evidence: "Confirm every mandatory requirement with evidence first.",
-  unmet: "This quote deviates from a mandatory requirement.",
   superseded: "This vendor has a newer quote to review.",
   stale: "This quote covers an older spec revision.",
   reply_review: "Review the newer replies and record the current quote first.",
@@ -176,7 +175,8 @@ function ApproveVendor({ projectId, itemId, rfqId }: { projectId: number; itemId
           <Dialog.Content className="floating-surface fixed top-1/2 left-1/2 z-50 w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 space-y-4 rounded-panel p-5 text-left text-foreground">
             <Dialog.Title className="text-lg font-semibold">Approve this vendor</Dialog.Title>
             <Dialog.Description className="text-sm text-muted-foreground">
-              This quote isn't the recommended one, so record why you're choosing it.
+              {offer?.comparison.status === "unmet" ? "This quote doesn't meet a mandatory requirement."
+                : "This quote isn't the recommended one."} Say why you're choosing it.
             </Dialog.Description>
             <form className="space-y-3" onSubmit={(event) => {
               event.preventDefault()

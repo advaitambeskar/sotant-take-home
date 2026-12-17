@@ -29,10 +29,11 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(len(asked.questions), 2)  # lead time and the one mandatory requirement
         self.assertEqual(decide(Terms(), status={}, round_number=4).action, "escalate")
 
-    def test_deviation_disqualifies_without_a_counter(self):
+    def test_deviation_goes_to_the_officer_without_a_counter(self):
         deviation = {"a" * 32: {"status": "deviation", "excerpt": "We cannot meet this requirement."}}
         result = decide(offer("1200"), status=deviation)
-        self.assertEqual((result.action, result.outcome, result.proposed_terms), ("walk_away", "disqualified", None))
+        self.assertEqual((result.action, result.outcome, result.proposed_terms), ("escalate", "awaiting_officer", None))
+        self.assertIn("The vendor can't meet a mandatory requirement.", result.reasons)
 
     def test_counter_opens_at_target_and_concedes_a_third(self):
         first = decide(offer("980"))
@@ -52,8 +53,10 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(decide(offer("880")).action, "accept")
         self.assertEqual(decide(offer("950"), final=True).outcome, "agreed")
         self.assertEqual(decide(offer("950"), round_number=4).action, "accept")
-        walked = decide(offer("1050"), final=True)
-        self.assertEqual((walked.action, walked.outcome), ("walk_away", "walked_away"))
+        # A final offer over budget is the officer's call, never an automatic walk-away.
+        over = decide(offer("1050"), final=True)
+        self.assertEqual((over.action, over.outcome), ("escalate", "awaiting_officer"))
+        self.assertIn("Price is above the walk-away price", over.reasons)
         self.assertEqual(decide(offer("1050"), round_number=4).action, "escalate")
         self.assertEqual(decide(Terms(), declined=True).outcome, "vendor_declined")
         no_limits = Limits("GBP", None, None, None, None, 4)

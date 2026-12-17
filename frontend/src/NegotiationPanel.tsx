@@ -39,7 +39,21 @@ function termsLabel(terms: NegotiationTerms | null) {
 function nextStep(negotiation: Negotiation, itemHref: string) {
   if (negotiation.status !== "awaiting_officer") return null
   const reason = negotiation.escalation_reason ?? ""
-  if (/target|walk-away|budget/i.test(reason)) {
+  if (/can't meet a mandatory requirement/i.test(reason)) {
+    const missed = [...reason.matchAll(/deviation from a mandatory requirement: ([^;]+)/gi)].map((match) => match[1].trim())
+    return <>They can't meet {missed.length ? <>“{missed.join("”, “")}”</> : "a mandatory requirement"}.
+      {" "}Approve them anyway, or end the negotiation.</>
+  }
+  if (/final offer misses/i.test(reason)) {
+    const misses = [
+      /above the walk-away/i.test(reason) && "over your max price",
+      /misses the need-by/i.test(reason) && "later than your need-by date",
+      /below the minimum/i.test(reason) && "under your minimum warranty",
+      /limits are in/i.test(reason) && "in a different currency",
+    ].filter(Boolean)
+    return <>Their final offer is {misses.join(", ") || "outside your targets"}. Approve them anyway, or end the negotiation.</>
+  }
+  if (/target or walk-away price|no price limit/i.test(reason)) {
     return <>Set a budget for this item so the agent can negotiate. <a className={linkClass} href={itemHref}>Set budget</a></>
   }
   const draft = [...negotiation.turns].reverse().find((turn) => turn.draft_status === "ready")
@@ -80,6 +94,12 @@ export default function NegotiationPanel({ projectId, negotiations, refresh }: {
             <p className="text-lg font-semibold tabular-nums">{quote ?? "Waiting for prices"}</p>
           </div>
           {step && <p role="status" className="text-sm">{step}</p>}
+          {procurement && /final offer misses|can't meet a mandatory/i.test(negotiation.escalation_reason ?? "") && negotiation.status === "awaiting_officer" &&
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" variant="outline" disabled={action.busy} onClick={() => void action.run(async () => {
+                await saveJson(url + "/end", {})
+              })}>End negotiation</Button>
+            </div>}
           <ErrorNotice error={action.error} />
           {sent.length > 0 && <details className="text-sm">
             <summary className="cursor-pointer text-muted-foreground">History ({sent.length})</summary>

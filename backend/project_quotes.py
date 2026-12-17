@@ -229,6 +229,11 @@ def select_offer(project_id: Id, offer_id: Id, payload: SelectionInput, db: Db, 
                                    or (package["recommendation"] or {}).get("offer_id") != offer_id):
         raise HTTPException(status_code=409, detail="The decision package changed. Review the updated evidence.")
     winner = next(offer for offer in offers if offer["id"] == offer_id)
+    if offer_id not in features and payload.rationale and winner["comparison"]["status"] == "unmet":
+        # The officer may approve a quote that misses the spec, with a written reason. It is not ranked, so it
+        # records no preference-learning signal.
+        assessments = {entry["requirement_id"]: entry for entry in winner["assessments"] if entry.get("excerpt", "").strip()}
+        features = {**features, offer_id: preferences.quote_features(company, project_id, winner, assessments)}
     if offer_id not in features:
         messages = {
             "stale": "This offer covers an older spec revision. Record an offer for the latest approved revision.",

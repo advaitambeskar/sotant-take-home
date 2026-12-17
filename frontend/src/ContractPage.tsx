@@ -122,8 +122,8 @@ function DraftPanel({ contract, url, refresh }: { contract: Contract; url: strin
     {status === "returned" && contract.vendor_question_id && <a className={linkClass} href={thread + "#message-" + contract.vendor_question_id}>
       Read vendor question
     </a>}
-    {status === "sent" && <p role="status" className="text-sm">Awaiting vendor signature.</p>}
-    {sending && <p role="status" className="text-sm">Sending the approved PDF…</p>}
+    {status === "sent" && <p role="status" className="text-sm">Sent to the vendor. Waiting for their acceptance.</p>}
+    {sending && <p role="status" className="text-sm">Emailing the contract to the vendor…</p>}
     {status === "signed" && <p className="text-sm">
       Signed by {contract.signed_by_name} {contract.signed_at && "· " + timeLabel(contract.signed_at)}
       {" · "}<a className={linkClass} href={thread + "#message-" + contract.signature_message_id}>Vendor acceptance</a>
@@ -159,10 +159,13 @@ function DraftPanel({ contract, url, refresh }: { contract: Contract; url: strin
         </Button>}
       </div>
     </>}
-    {legal && status === "approved" && <Button disabled={sending || action.busy}
-      onClick={() => void action.run(async () => { await saveJson(url + "/send-for-signature", { version }) })}>
-      {delivery?.status === "failed" ? "Retry signature delivery" : "Send for signature"}
-    </Button>}
+    {status === "approved" && !sending && (currentPersonaId() === "procurement" ? <div className="flex flex-wrap items-center gap-3">
+      <Button disabled={action.busy}
+        onClick={() => void action.run(async () => { await saveJson(url + "/send-for-signature", { version }) })}>
+        {delivery?.status === "failed" ? "Try sending again" : "Email contract to vendor"}
+      </Button>
+      <p className="text-sm text-muted-foreground">Sends the agreement and spec PDFs to {contract.terms.vendor}.</p>
+    </div> : <p className="text-sm text-muted-foreground">Approved. Procurement will email it to the vendor.</p>)}
     {currentPersonaId() === "procurement" && status === "returned" && contract.return_to === "procurement" &&
       <div className="flex flex-wrap gap-2">
         <Button variant="outline" asChild><a href={projectItemSectionPath(contract.project_id, contract.item_id, "quotes")}>

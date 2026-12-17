@@ -177,7 +177,9 @@ class ProjectWorkflowTests(unittest.TestCase):
         pending = record(assessment=None)
         self.post(f"{self.base}/offers/{pending['id']}/select", {"rationale": "Pending."}, 409)
         deviation = record(assessment="deviation")
-        self.post(f"{self.base}/offers/{deviation['id']}/select", {"rationale": "Deviates."}, 409)
+        # Missing a mandatory requirement is the officer's call: allowed with a written reason, never recommended.
+        overridden = self.post(f"{self.base}/offers/{deviation['id']}/select", {"rationale": "Deviates."})
+        self.assertEqual(overridden["preference_decision"]["alternative_offer_ids"], [])
         confirmed = record()
         offers = self.get(self.base)["offers"]
         self.assertEqual([offer["comparison"]["status"] for offer in offers], ["eligible", "superseded", "superseded"])
@@ -294,7 +296,7 @@ class ProjectWorkflowTests(unittest.TestCase):
         for persona in ("legal", "procurement"):
             self.post(path + "/reviews", decision, 403, persona)
         self.post(path + "/reviews", decision, 409, "director")
-        self.post(path + "/send-for-signature", {"version": 1}, 409, "legal")
+        self.post(path + "/send-for-signature", {"version": 1}, 409, "procurement")
         self.post(path + "/reviews", decision, 201, "finance")
         self.assertEqual(self.get(path)["pending_stage"], "director")
         self.assertEqual(self.get("/api/inbox", "director")["unread"], 1)
@@ -321,10 +323,10 @@ class ProjectWorkflowTests(unittest.TestCase):
         original = draft["document_version_id"]
         self.post(path + "/reviews", {"version": 1, "decision": "approved", "note": "Within budget."}, 201, "finance")
         self.assertEqual(self.get(path)["status"], "approved")
-        for persona in ("procurement", "finance", "director"):
+        for persona in ("legal", "finance", "director"):
             self.post(path + "/send-for-signature", {"version": 1}, 403, persona)
-        pending = self.post(path + "/send-for-signature", {"version": 1}, 202, "legal")
-        self.assertEqual(self.post(path + "/send-for-signature", {"version": 1}, 202, "legal"), pending)
+        pending = self.post(path + "/send-for-signature", {"version": 1}, 202, "procurement")
+        self.assertEqual(self.post(path + "/send-for-signature", {"version": 1}, 202, "procurement"), pending)
         with vendor_store.connect(self.database_url) as db:
             delivery = db.execute("SELECT * FROM project_deliveries WHERE id = %s", (pending["id"],)).fetchone()
             self.assertEqual(delivery["attachment_version_ids"], [original])
@@ -375,7 +377,7 @@ class ProjectWorkflowTests(unittest.TestCase):
             patch("backend.project_mail.read_thread", return_value=[original]),
             patch("backend.project_mail.send_message", return_value={"provider_id": "contract-send", "thread_id": thread_id}) as send,
         ):
-            pending = self.post(path + "/send-for-signature", {"version": 1}, 202, "legal")
+            pending = self.post(path + "/send-for-signature", {"version": 1}, 202, "procurement")
             self.assertTrue(project_outreach.process_delivery(self.database_url, account, demo_config=config))
         payload = send.call_args.args[0]
         self.assertEqual(payload["threadId"], thread_id)
@@ -401,7 +403,7 @@ class ProjectWorkflowTests(unittest.TestCase):
     def test_vendor_contract_question_returns_to_legal(self):
         path, _ = self.start_contract_review(450)
         self.post(path + "/reviews", {"version": 1, "decision": "approved", "note": "Approved."}, 201, "finance")
-        self.post(path + "/send-for-signature", {"version": 1}, 202, "legal")
+        self.post(path + "/send-for-signature", {"version": 1}, 202, "procurement")
         self.assertTrue(project_outreach.process_delivery(self.database_url, ""))
         with patch("backend.contract_signature.asks_question", return_value=True):
             while project_worker.run_once(self.database_url):
@@ -416,7 +418,7 @@ class ProjectWorkflowTests(unittest.TestCase):
         self.assertEqual(saved.status_code, 200, saved.text)
         self.post(path + "/review", {"version": 2}, 200, "legal")
         self.post(path + "/reviews", {"version": 2, "decision": "approved", "note": "Rechecked."}, 201, "finance")
-        self.post(path + "/send-for-signature", {"version": 2}, 202, "legal")
+        self.post(path + "/send-for-signature", {"version": 2}, 202, "procurement")
         self.assertTrue(project_outreach.process_delivery(self.database_url, ""))
         while project_worker.run_once(self.database_url):
             pass
@@ -956,14 +958,16 @@ class ProjectWorkflowTests(unittest.TestCase):
         self.assertIn("subject to contract", offer["notes"])
 
         _, gap = negotiation("Gap Pumps")
-        self.assertEqual(gap["status"], "disqualified")
-        self.assertEqual([turn["action"] for turn in gap["turns"]], ["walk_away"])
-        self.assertTrue(gap["turns"][0]["auto_sent"])
+        self.assertEqual(gap["status"], "awaiting_officer")
+        self.assertEqual([turn["action"] for turn in gap["turns"]], ["escalate"])
+        self.assertIn("mandatory requirement", gap["escalation_reason"])
 
         _, firm = negotiation("Firm Pumps")
-        self.assertEqual(firm["status"], "walked_away")
-        self.assertEqual([turn["action"] for turn in firm["turns"]], ["counter", "walk_away"])
+        self.assertEqual(firm["status"], "awaiting_officer")
+        self.assertEqual([turn["action"] for turn in firm["turns"]], ["counter", "escalate"])
         self.assertIsNone(firm["agreed_offer_id"])
+        ended = self.post(f"{self.base}/negotiations/{firm['id']}/end", {}, status=200)
+        self.assertEqual(ended["status"], "walked_away")
 
         details, leaky = negotiation("Leaky Pumps")
         self.assertEqual(leaky["status"], "awaiting_officer")

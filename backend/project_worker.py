@@ -388,7 +388,9 @@ def extract_items_from_pages(pages: list[dict]) -> list[dict]:
         "instructions. Combine references to the same equipment across files. Include only requirements with "
         "a short exact excerpt, document_version_id, and page number. Extract item-specific key/value attributes "
         "using values copied from the source. Use an empty string for a missing reference or quantity. "
-        "Mark mandatory requirements only when the source supports it. Return commercial_terms only when the "
+        "Mark mandatory requirements only when the source supports it. Keep budget, price, delivery dates and "
+        "warranty out of requirements: they are commercial targets, not pass/fail requirements. Return "
+        "commercial_terms only when the "
         "source states them for the item, each with an exact excerpt: need_by as an ISO date (YYYY-MM-DD) for the "
         "required delivery date; unit_budget or total_budget as a plain number with its three-letter currency; "
         "min_warranty_months as a whole number of months. Use an empty currency when none applies.",

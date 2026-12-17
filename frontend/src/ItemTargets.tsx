@@ -29,10 +29,10 @@ export function ItemTargets({ item, projectId, refresh }: { item: Item; projectI
 
   if (!missing && !editing) {
     return (
-      <section aria-labelledby="item-targets" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3 text-sm">
-        <p className="min-w-0"><span id="item-targets" className="font-medium">Budget & terms</span>
+      <section aria-labelledby="item-targets" className="flex items-center gap-3 rounded-xl border border-border bg-card px-4 py-2 text-sm">
+        <p className="min-w-0 flex-1"><span id="item-targets" className="font-medium">Budget & terms</span>
           <span className="text-muted-foreground"> · {summary}</span></p>
-        <Button size="sm" variant="ghost" onClick={() => setEditing(true)}>Edit</Button>
+        <Button size="sm" variant="ghost" className="shrink-0" onClick={() => setEditing(true)}>Edit</Button>
       </section>
     )
   }

@@ -369,7 +369,7 @@ def decide_review(project_id: Id, contract_id: Id, payload: ReviewInput, db: Db,
         contract_task(db, contract, payload.return_to, "contract_returned", "Contract returned")
     elif stage == progress["required_stages"][-1]:
         change_status(db, contract, "approved", persona.actor)
-        contract_task(db, contract, "legal", "contract_approved", "Ready for signature")
+        contract_task(db, contract, "procurement", "contract_approved", "Ready to send to vendor")
     else:
         contract_task(db, contract, "director", "contract_in_review", "Review supply agreement")
     return review
@@ -397,7 +397,8 @@ def send_for_signature(project_id: Id, contract_id: Id, payload: ContractVersion
     from backend import project_outreach as outreach
     from backend import vendor_simulator
 
-    require("draft_contract", persona, "send contracts for signature")
+    # Once every required reviewer has approved, procurement owns the vendor relationship and sends the agreement.
+    require("procure", persona, "send contracts to the vendor")
     store.project(db, project_id, lock=True)
     contract = get_contract(db, project_id, contract_id)
     version = payload.version
@@ -420,10 +421,15 @@ def send_for_signature(project_id: Id, contract_id: Id, payload: ContractVersion
     if db.execute("SELECT 1 FROM project_deliveries WHERE rfq_id = %s AND status IN ('queued', 'sending')",
                   (record["id"],)).fetchone():
         raise HTTPException(status_code=409, detail="Wait for the current vendor email to finish sending.")
-    _, attachments = outreach.draft_attachments(db, project_id, [], [contract["document_version_id"]])
+    # The approved agreement goes with the specification it schedules, never internal review evidence.
+    spec = db.execute("SELECT document_version_ids FROM item_spec_revisions WHERE id = %s",
+                      (contract["terms"]["revision_id"],)).fetchone()
+    _, attachments = outreach.draft_attachments(
+        db, project_id, [], [contract["document_version_id"], *((spec or {}).get("document_version_ids") or [])])
     return outreach.queue_delivery(
         db, record, account=account, subject=record["subject"],
-        body=f"Please review and confirm your acceptance of contract {contract_id} version {version} in the attached PDF.",
+        body=(f"Please find attached our supply agreement (contract {contract_id} version {version}) and the "
+              "technical specification it refers to. Please review and reply to confirm your acceptance."),
         items=[], attachment_version_ids=attachments, contract_id=contract_id, contract_version=version,
         queued_by=persona.actor,
     )

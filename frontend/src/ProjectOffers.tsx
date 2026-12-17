@@ -330,7 +330,8 @@ export default function ProjectOffers({ data, itemId, refresh }: {
   const action = useProjectAction(refresh)
   const latest = data.revisions.filter((entry) => entry.item_id === item?.id && entry.approved_at)
     .reduce((number, entry) => Math.max(number, entry.number), 0)
-  const eligible = compared.filter((offer) => offer.comparison.status === "eligible" &&
+  // Quotes that miss a mandatory requirement can still be approved, with a reason: it's procurement's call.
+  const eligible = compared.filter((offer) => (offer.comparison.status === "eligible" || offer.comparison.status === "unmet") &&
     !(selection && offer.selected && selection.return_to !== "procurement"))
   const policy = data.vendor_preferences
 
@@ -390,7 +391,8 @@ export default function ProjectOffers({ data, itemId, refresh }: {
         <Field label="Offer">
           <select name="offer_id" className={selectClass} required>
             <option value="">Choose an offer</option>
-            {eligible.map((offer) => <option key={offer.id} value={offer.id}>{offer.company_name} · Offer {offer.id}</option>)}
+            {eligible.map((offer) => <option key={offer.id} value={offer.id}>
+              {offer.company_name}{offer.comparison.status === "unmet" ? " (doesn't meet spec)" : ""}</option>)}
           </select>
         </Field>
         <Field label="Why this vendor"><Textarea name="rationale" rows={2} maxLength={4000} required /></Field>

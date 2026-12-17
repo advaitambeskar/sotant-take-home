@@ -204,9 +204,10 @@ def plan(
     if declined:
         return Plan("close", "vendor_declined", reasons=["The vendor declined to quote."])
     if deviations:
-        return Plan("walk_away", "disqualified", reasons=[
+        # Even a mandatory requirement is the officer's call: stop and ask rather than rule the vendor out.
+        return Plan("escalate", "awaiting_officer", reasons=["The vendor can't meet a mandatory requirement.", *[
             f"The vendor stated a deviation from a mandatory requirement: {entry['text']}" for entry in deviations
-        ])
+        ]])
     rounds_left = round_number < limits.max_rounds
     unconfirmed = [entry for entry in mandatory if requirement_status.get(entry["id"], {}).get("status") != "confirmed"]
     missing = vendor.missing()
@@ -233,7 +234,8 @@ def plan(
                "The round limit is used up and the terms are within every limit.")
         return Plan("accept", "agreed", proposed_terms=vendor, reasons=[why])
     if failures and vendor_final:
-        return Plan("walk_away", "walked_away", reasons=["The vendor's final offer crosses a limit.", *failures])
+        # Budget, timeline and warranty are trade-offs, not disqualifiers: the officer decides.
+        return Plan("escalate", "awaiting_officer", reasons=["The vendor's final offer misses a target.", *failures])
     if not rounds_left:
         return Plan("escalate", "awaiting_officer", reasons=["The round limit is used up.", *failures])
     # Counter every term outside a limit, then the worst remaining term, up to two terms where possible.

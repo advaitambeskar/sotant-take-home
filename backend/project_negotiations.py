@@ -491,6 +491,20 @@ def resume(project_id: Id, negotiation_id: Id, db: Db) -> dict:
     return updated
 
 
+@router.post("/negotiations/{negotiation_id}/end")
+def end(project_id: Id, negotiation_id: Id, db: Db) -> dict:
+    """The officer decides not to go ahead with this vendor's terms."""
+    negotiation = editable(db, project_id, negotiation_id)
+    db.execute("""
+        UPDATE project_drafts SET status = 'superseded', edit_version = edit_version + 1
+        WHERE rfq_id = %s AND kind = 'negotiation' AND status = 'ready'
+    """, (negotiation["rfq_id"],))
+    return db.execute("""
+        UPDATE negotiations SET status = 'walked_away', escalation_reason = NULL, updated_at = now()
+        WHERE id = %s RETURNING *
+    """, (negotiation_id,)).fetchone()
+
+
 @router.put("/negotiations/{negotiation_id}/limits")
 def update_limits(project_id: Id, negotiation_id: Id, payload: LimitsInput, db: Db) -> dict:
     negotiation = editable(db, project_id, negotiation_id)

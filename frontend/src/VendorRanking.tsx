@@ -18,6 +18,10 @@ type SendResult = { queued: { draft_id: number }[]; skipped: { company_name: str
 function vendorStatus(vendor: RankedVendor) {
   if (vendor.negotiation_status) return negotiationLabels[vendor.negotiation_status]
   if (vendor.issued) return "RFQ sent"
+  if (vendor.status === "disqualified") {
+    const missed = vendor.disqualify_reasons.map((reason) => reason.requirement)
+    return missed.length ? "Misses: " + missed.join("; ") : "Doesn't meet spec"
+  }
   return vendor.status === "shortlisted" ? "RFQ ready to send" : "Not contacted"
 }
 
@@ -82,7 +86,8 @@ export default function VendorRanking({ data, item, refresh }: { data: Workspace
       </details>}
       {ruledOut.length > 0 && <details className="text-sm">
         <summary className="cursor-pointer text-muted-foreground">Don't meet the spec ({ruledOut.length})</summary>
-        <p className="mt-2">{ruledOut.map((vendor) => vendor.company_name).join(", ")}</p>
+        <p className="mt-2 text-muted-foreground">You can still add any of them if you want their quote.</p>
+        <div className="mt-2"><DataTable label="Don't meet the spec" rows={ruledOut} columns={table} rowId={(row) => String(row.id)} /></div>
       </details>}
     </section>
   )

@@ -4,6 +4,7 @@ import { PageHeader, projectsLink } from "@/components/PageLayout"
 import { ErrorNotice, Field, linkClass, panelClass, useProjectAction } from "@/components/ProjectControls"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
+import Markdown from "@/components/Markdown"
 import ContractReviewPackage from "@/ContractReviewPackage"
 import { currentPersonaId } from "@/persona"
 import {
@@ -93,6 +94,7 @@ function Reviews({ contract, url, refresh }: { contract: Contract; url: string; 
 function DraftPanel({ contract, url, refresh }: { contract: Contract; url: string; refresh: () => Promise<void> }) {
   const { version, status, body_markdown, draft_error } = contract
   const [body, setBody] = useState(body_markdown ?? "")
+  const [editingText, setEditingText] = useState(false)
   const action = useProjectAction(refresh)
   const legal = currentPersonaId() === "legal"
   const returned = status === "returned" && contract.return_to === "legal"
@@ -132,10 +134,13 @@ function DraftPanel({ contract, url, refresh }: { contract: Contract; url: strin
         {contract.flags.map((note) => <li key={note}>{note}</li>)}
       </ul>
     </aside>}
-    {body_markdown && (editable ? <Field label="Agreement Markdown">
+    {body_markdown && editable && <div className="flex justify-end">
+      <Button size="sm" variant="ghost" onClick={() => setEditingText(!editingText)}>{editingText ? "Preview" : "Edit text"}</Button>
+    </div>}
+    {body_markdown && (editable && editingText ? <Field label="Agreement text">
       <Textarea value={body} onChange={(event) => setBody(event.target.value)} disabled={action.busy}
         className="h-[52vh] min-h-72 field-sizing-fixed resize-y p-4 font-mono text-sm leading-relaxed" />
-    </Field> : <div className="text-sm leading-relaxed whitespace-pre-wrap wrap-anywhere">{body_markdown}</div>)}
+    </Field> : <Markdown className="rounded-xl border border-border bg-card p-5 sm:p-6">{editable ? body : body_markdown}</Markdown>)}
     <ErrorNotice error={action.error || draft_error || delivery?.error || ""} />
     {legal && (status === "requested" || (status === "drafting" && draft_error)) &&
       <Button disabled={action.busy} onClick={() => void action.run(async () => { await saveJson(url + "/draft", {}) })}>

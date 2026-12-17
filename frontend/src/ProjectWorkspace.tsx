@@ -6,6 +6,7 @@ import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { ProjectDefaults } from "@/ItemTargets"
 import ProjectActivity from "@/ProjectActivity"
+import { currentPersonaId } from "@/persona"
 import ProjectContracts from "@/ProjectContracts"
 import ProjectOffers from "@/ProjectOffers"
 import ProjectSpecs from "@/ProjectSpecs"
@@ -48,7 +49,7 @@ function Overview({ data, refresh }: { data: Workspace; refresh: () => Promise<v
               {rfq.company_name} · {rfq.subject}
             </a> <span className="text-muted-foreground">· {rfqStatus(rfq)}</span></li>
           ))}
-          {pending.length > 0 && <li><a className={linkClass} href={projectView(project.id, "activity")}>
+          {pending.length > 0 && currentPersonaId() === "director" && <li><a className={linkClass} href={projectView(project.id, "activity")}>
             {pending.length} pending or failed pipeline {pending.length === 1 ? "run" : "runs"}
           </a></li>}
         </ul>
@@ -88,7 +89,7 @@ export default function ProjectWorkspace({ projectId, itemsRoute, itemId, itemVi
     (rfq.sending || (rfq.awaiting_reply && !rfq.replied_at))) ?? false
   const monitoring = data?.rfqs.some((rfq) => rfq.gmail_thread_id && !rfq.closed_at) ?? false
   const item = data?.items.find((entry) => entry.id === itemId)
-  const links: { id: string; label: string; href: string }[] = sections.map(({ id, label }) => ({ id, label,
+  const links: { id: string; label: string; href: string }[] = sections.filter(({ id }) => id !== "activity" || currentPersonaId() === "director").map(({ id, label }) => ({ id, label,
     href: id === "items" ? projectItemsPath(projectId) : projectView(projectId, id),
   }))
   if (view === "rfqs" || data?.rfqs.some((rfq) => !rfq.item_ids?.length)) {

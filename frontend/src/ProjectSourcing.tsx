@@ -1,6 +1,4 @@
 import { useMemo, useState, type FormEvent } from "react"
-import { Info } from "lucide-react"
-import { Tooltip } from "radix-ui"
 import DataTable, { dataColumns } from "@/components/DataTable"
 import { ErrorNotice, Field, linkClass, panelClass, selectClass, useProjectAction } from "@/components/ProjectControls"
 import { Button } from "@/components/ui/button"
@@ -79,54 +77,10 @@ function RfqForm({ data, item, vendorId }: { data: Workspace; item: Item; vendor
   )
 }
 
-function SelectionTooltip({ selection, href, name }: { selection: VendorSelectionEvidence; href: string; name: string }) {
-  const fit = selection.capability_fit === "strong" ? "Direct capability match"
-    : selection.capability_fit === "plausible" ? "Related capability match" : undefined
-  const mandatory = selection.open_mandatory_requirements?.length
-  const open = mandatory || selection.open_requirements?.length || 0
-  const source = selection.source_sheet
-    ? selection.source_sheet + (selection.source_row ? ` · row ${selection.source_row}` : "") : undefined
-  const rankedFacts = (selection.preference_criteria ?? []).flatMap((criterion) => {
-    const fact = selection.preference_facts?.[criterion]
-    return fact ? [{ label: preferenceLabels[criterion], summary: fact.summary }] : []
-  })
-  return <Tooltip.Root>
-    <Tooltip.Trigger asChild>
-      <a className={linkClass} href={href}>{name}{" "}<Info aria-hidden="true" className="inline size-3.5 align-text-bottom text-muted-foreground" /></a>
-    </Tooltip.Trigger>
-    <Tooltip.Portal>
-      <Tooltip.Content side="right" align="start" sideOffset={8} collisionPadding={12}
-        className="floating-surface z-50 w-88 max-w-[calc(100vw-1.5rem)] rounded-tile">
-        <div className="max-h-[var(--radix-tooltip-content-available-height)] space-y-2 overflow-y-auto p-3.5 text-xs leading-relaxed wrap-anywhere">
-          <p className="font-semibold">Why selected</p>
-          {fit && <p className="font-medium text-muted-foreground">{fit}</p>}
-          {selection.reason && <p>{selection.reason}</p>}
-          <ul className="space-y-1 border-t border-border pt-2">
-            {selection.evidence.slice(0, 2).map(({ label, text }) =>
-              <li key={label + text}><strong>{label}</strong> · <q>{text}</q></li>)}
-          </ul>
-          {rankedFacts.map(({ label, summary }) => <p key={label}><strong>{label}</strong> · {summary}</p>)}
-          {open > 0 && <p className="text-muted-foreground">
-            {open} {mandatory ? "mandatory " : ""}requirement{open === 1 ? "" : "s"} to confirm
-          </p>}
-          {source && <p className="text-muted-foreground">{source}</p>}
-          {selection.revision_number != null && <p>Selected for spec revision {selection.revision_number}</p>}
-        </div>
-        <Tooltip.Arrow className="fill-glass-raised" />
-      </Tooltip.Content>
-    </Tooltip.Portal>
-  </Tooltip.Root>
-}
-
 function VendorTable({ projectId, itemId, vendors }: { projectId: number; itemId: number; vendors: VendorOutreach[] }) {
   const columns = useMemo(() => vendorColumns.columns([
     vendorColumns.accessor("name", { header: "Vendor", meta: { rowHeader: true }, cell: ({ row, getValue }) => {
-      const vendor = row.original
-      const selection = vendor.defaultThread.selection_evidence
-        ?? vendor.threads.find((thread) => thread.selection_evidence)?.selection_evidence
-      const href = itemVendorPath(projectId, itemId, vendor.id)
-      return selection ? <SelectionTooltip selection={selection} href={href} name={getValue()} />
-        : <a className={linkClass} href={href}>{getValue()}</a>
+      return <a className={linkClass} href={itemVendorPath(projectId, itemId, row.original.id)}>{getValue()}</a>
     } }),
     vendorColumns.accessor("status", { header: "Status", cell: ({ row, getValue }) => {
       const { id, action, defaultThread } = row.original
@@ -138,16 +92,10 @@ function VendorTable({ projectId, itemId, vendors }: { projectId: number; itemId
       const value = getValue()
       return value ? <time dateTime={value}>{timeLabel(value)}</time> : "—"
     } }),
-    vendorColumns.accessor("replyDue", { header: "Reply due", cell: ({ getValue }) => {
-      const value = getValue()
-      return value ? <time dateTime={value}>{dateLabel(value + "T00:00:00")}</time> : "—"
-    } }),
   ]), [projectId, itemId])
 
-  return <Tooltip.Provider delayDuration={225}>
-    <DataTable label="Vendor outreach" rows={vendors} columns={columns} rowId={(row) => String(row.id)}
-      rowClassName={(row) => row.action ? "bg-accent" : undefined} />
-  </Tooltip.Provider>
+  return <DataTable label="Vendors" rows={vendors} columns={columns} rowId={(row) => String(row.id)}
+    rowClassName={(row) => row.action ? "bg-accent" : undefined} />
 }
 
 function VendorCorrespondence({ data, itemId, vendor, rfqId, refresh }: {
@@ -217,7 +165,7 @@ export default function ProjectSourcing({ data, item, rfqId, itemVendorId, vendo
   return (
     <section className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 className="text-lg font-semibold">{item ? "Vendor outreach" : "Unassigned RFQs"}</h2>
+        <h2 className="text-lg font-semibold">{item ? "Vendors" : "Unassigned RFQs"}</h2>
         {item && hasApprovedSpec && <Button size="sm" variant="outline" disabled={action.busy || matchingBusy}
           onClick={() => void action.run(async () => {
             await saveJson(projectRoot(projectId) + "/items/" + item.id + "/match-vendors", {})
@@ -228,13 +176,9 @@ export default function ProjectSourcing({ data, item, rfqId, itemVendorId, vendo
       {item && noMatches && <p role="status" className="text-sm text-muted-foreground">
         No suppliers had enough evidence to match this spec. Search the rolodex to add an RFQ or run Find vendors again.
       </p>}
-      {item && matching && <p className="text-sm"><a className={linkClass} href={projectItemSectionPath(projectId, item.id, "activity")}>
-        View vendor matching activity
-      </a></p>}
-      {item && <VendorRanking data={data} item={item} refresh={refresh} />}
-      {item && vendors.length > 0 && <h3 className="font-semibold">Correspondence</h3>}
       {item && (vendors.length ? <VendorTable projectId={projectId} itemId={item.id} vendors={vendors} />
         : !noMatches && !matchingBusy && <p className="text-sm text-muted-foreground">No RFQs for this item yet.</p>)}
+      {item && <VendorRanking data={data} item={item} refresh={refresh} />}
       {!item && (unassigned.length ? <DataTable label="Unassigned RFQs" rows={unassigned} columns={columns} rowId={(row) => String(row.id)} />
         : <p className="text-sm text-muted-foreground">No unassigned RFQs.</p>)}
       {item && <RfqForm key={vendorId} data={data} item={item} vendorId={vendorId} />}

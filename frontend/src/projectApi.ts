@@ -420,7 +420,7 @@ export const projectItemPath = (projectId: number, itemId: number, revisionId?: 
 }
 export const itemSections = [
   { id: "spec", label: "Specification" },
-  { id: "rfqs", label: "Vendor outreach" },
+  { id: "rfqs", label: "Vendors" },
   { id: "quotes", label: "Quotes" },
   { id: "activity", label: "Activity" },
 ] as const

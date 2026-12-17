@@ -16,9 +16,9 @@ import {
 } from "@/projectApi"
 
 const tabs = [
-  { id: "requirements", label: "Key Requirements", icon: Layers },
+  { id: "requirements", label: "Requirements", icon: Layers },
   { id: "details", label: "Details", icon: Info },
-  { id: "history", label: "Revision History", icon: History },
+  { id: "history", label: "History", icon: History },
 ] as const
 
 function readLocation(): { revisionId: number; tab: SpecificationTab } {
@@ -124,17 +124,6 @@ function RevisionScreen({ data, item, revision, revisions, tab, navigate, refres
               </h2>
               {revision && <RevisionBadge approved={Boolean(revision.approved_at)} />}
             </div>
-            <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-muted-foreground">
-              {revision?.approved_by && <span className="inline-flex min-w-0 items-center gap-2">
-                <UserRound aria-hidden="true" className="size-4 shrink-0" /> <span className="wrap-anywhere">Approved by {revision.approved_by}</span>
-              </span>}
-              {revision && <span className="inline-flex items-center gap-2">
-                <CalendarDays aria-hidden="true" className="size-4" />
-                <time dateTime={revision.approved_at ?? revision.created_at}>
-                  {!revision.approved_at && "Created "}{timeLabel(revision.approved_at ?? revision.created_at)}
-                </time>
-              </span>}
-            </div>
           </div>
           {revision && <DropdownMenu.Root>
             <DropdownMenu.Trigger asChild>
@@ -162,20 +151,11 @@ function RevisionScreen({ data, item, revision, revisions, tab, navigate, refres
               expand(trigger)
             }} />
         )}
-        {revision && <div className="mt-6 grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
-          <Metric icon={<Check />} label="Status" value={revision.approved_at ? "Approved" : "Draft"}
-            tone={revision.approved_at ? "success" : "warning"} />
-          <Metric icon={<Paperclip />} label="Attachments" value={attachments.length + (attachments.length === 1 ? " PDF" : " PDFs")} />
-          <Metric icon={<Layers />} label="Key requirements" value={keyRequirements.length} />
-          <Metric icon={<ScanLine />} label="PDF evidence"
-            value={requirements.length ? evidenceCount + " of " + requirements.length : "—"}
-            title="Requirements with a cited PDF page" />
-        </div>}
         <Tabs.Root value={tab} onValueChange={(value) => navigate(revision?.id, value as SpecificationTab)} className="mt-6">
           <Tabs.List aria-label="Specification sections" className="section-nav">
             {tabs.map(({ id, label, icon: Icon }) => (
               <Tabs.Trigger key={id} value={id} className="section-link">
-                <Icon aria-hidden="true" className="hidden size-4 shrink-0 sm:block" /> <span>{label}{id === "requirements" && revision && " (" + keyRequirements.length + ")"}</span>
+                <Icon aria-hidden="true" className="hidden size-4 shrink-0 sm:block" /> <span>{label}</span>
               </Tabs.Trigger>
             ))}
           </Tabs.List>
@@ -220,12 +200,6 @@ function RevisionScreen({ data, item, revision, revisions, tab, navigate, refres
             setPreviewOpen(false)
             window.requestAnimationFrame(() => previewTrigger.current?.focus())
           }} />
-        <section aria-labelledby="timeline-title" className="surface space-y-4 p-4 sm:p-5">
-          <h2 id="timeline-title" className="flex items-center gap-2.5 text-lg font-semibold tracking-tight">
-            <History aria-hidden="true" className="size-5" /> Revision Timeline
-          </h2>
-          <RevisionTimeline revisions={revisions} selected={revision?.id} select={(id) => navigate(id)} />
-        </section>
       </aside>
     </div>
   )
@@ -290,16 +264,13 @@ function RequirementList({ requirements, keyRequirements, showAll, toggleAll, do
   requirements: Requirement[]; keyRequirements: Requirement[]; showAll: boolean; toggleAll: () => void
   documents: DocumentVersion[]; selectEvidence: (id: number, page: number, trigger: HTMLElement) => void
 }) {
-  const rows = showAll ? requirements : keyRequirements
+  const rows = showAll || keyRequirements.length === 0 ? requirements : keyRequirements
   return (
     <section aria-labelledby="key-requirements-title" className="space-y-4">
       <div>
         <h3 id="key-requirements-title" className="text-lg font-semibold tracking-tight">
-          {showAll ? "All Requirements" : "Key Requirements"}
+          {showAll || keyRequirements.length === 0 ? "Requirements" : "Key requirements"}
         </h3>
-        {requirements.length > 0 && <p className="mt-0.5 text-sm text-muted-foreground">
-          {showAll ? "Mandatory requirements and preferences in saved order." : "Review the mandatory requirements and their source evidence."}
-        </p>}
       </div>
       <div id="revision-requirements" className="space-y-2.5">
         {rows.length === 0 && <p className="rounded-xl border border-border bg-card p-4 text-sm text-muted-foreground">
@@ -345,7 +316,7 @@ function RequirementList({ requirements, keyRequirements, showAll, toggleAll, do
           )
         })}
       </div>
-      {keyRequirements.length < requirements.length && (
+      {keyRequirements.length > 0 && keyRequirements.length < requirements.length && (
         <Button type="button" variant="secondary" aria-controls="revision-requirements" aria-expanded={showAll}
           onClick={toggleAll} className="w-full">
           <ChevronDown aria-hidden="true" className={cn("size-4", showAll && "rotate-180")} />
@@ -383,24 +354,14 @@ function QuickSummary({ item, revision, keyRequirements }: { item: Item; revisio
   return (
     <section aria-labelledby="quick-summary-title" className="surface space-y-3 p-4 sm:p-5">
       <h2 id="quick-summary-title" className="flex items-center gap-2.5 text-lg font-semibold tracking-tight">
-        <FileCheck aria-hidden="true" className="size-5 text-primary" /> Quick Summary
+        <FileCheck aria-hidden="true" className="size-5 text-primary" /> Summary
       </h2>
       <p className="text-sm leading-relaxed text-muted-foreground wrap-anywhere">
-        {revision ? <>Revision {revision.number} for {item.name} is {revision.approved_at ? "approved" : "a draft"}.
-          {highlights.length > 0 && <> {highlights.map((requirement) => {
+        {revision ? <>{highlights.length > 0 && <>{highlights.map((requirement) => {
             const line = compact(requirement.text, 120)
             return /[.!?…]$/.test(line) ? line : line + "."
           }).join(" ")}</>}</> : "This item does not have a specification revision yet."}
       </p>
-      <dl className="divide-y divide-border border-t border-border text-sm">
-        <SummaryField icon={<Layers />} label="Item scope">{item.name}
-          {item.reference && item.reference !== item.name && <span className="whitespace-nowrap"> · {item.reference}</span>}
-        </SummaryField>
-        {revision && <SummaryField icon={<ScanLine />} label="Requirements">{keyRequirements.length} key ({revision.requirements.length} total)</SummaryField>}
-        {timestamp && <SummaryField icon={<CalendarDays />} label={revision?.updated_at ? "Last updated" : revision?.approved_at ? "Approved" : "Created"}>
-          <time dateTime={timestamp}>{timeLabel(timestamp)}</time>
-        </SummaryField>}
-      </dl>
     </section>
   )
 }

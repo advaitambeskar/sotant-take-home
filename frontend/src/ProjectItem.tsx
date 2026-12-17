@@ -3,6 +3,7 @@ import ItemSpecification from "@/ItemSpecification"
 import ProjectActivity from "@/ProjectActivity"
 import ProjectOffers from "@/ProjectOffers"
 import ProjectSourcing from "@/ProjectSourcing"
+import { currentPersonaId } from "@/persona"
 import { itemSections, projectItemSectionPath, projectItemsPath, type Item, type Workspace } from "@/projectApi"
 
 export default function ProjectItem({ data, item, view, rfqId, itemVendorId, vendorId, refresh }: {
@@ -10,7 +11,8 @@ export default function ProjectItem({ data, item, view, rfqId, itemVendorId, ven
   refresh: () => Promise<void>
 }) {
   const projectId = data.project.id
-  const links = itemSections.map(({ id, label }) => ({ id, label, href: projectItemSectionPath(projectId, item.id, id) }))
+  // The activity log is an audit view: only the operations director sees it.
+  const links = itemSections.filter(({ id }) => id !== "activity" || currentPersonaId() === "director").map(({ id, label }) => ({ id, label, href: projectItemSectionPath(projectId, item.id, id) }))
 
   return (
     <>

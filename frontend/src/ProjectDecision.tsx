@@ -206,19 +206,13 @@ export default function ProjectDecision({ decision, offers, projectId, refresh }
     <section className="surface recommendation space-y-3 p-5 sm:p-6" aria-labelledby="decision-heading">
       <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-4">
         <div className="min-w-0 flex-1 basis-72 space-y-1.5">
-          {recommended && <p className="text-xs font-semibold tracking-[0.04em] text-accent-foreground uppercase">
-            Decision package · recommended
-          </p>}
+          <p className="text-xs font-semibold tracking-[0.04em] text-accent-foreground uppercase">
+            {chosen ? "Approved" : recommended ? "Recommended" : "Quotes"}
+          </p>
           <h2 id="decision-heading" className="font-display text-2xl leading-tight font-semibold wrap-anywhere">
-            {recommended?.company_name ?? "Decision package"}
+            {chosen?.company_name ?? recommended?.company_name ?? "No quote to recommend yet"}
           </h2>
-          <p className="font-medium">{decision.reason}</p>
-          {recommended && recommended.criteria.length > 0 && <p className="text-muted-foreground">
-            Compared on {recommended.criteria.map((criterion) => preferenceLabels[criterion].toLowerCase()).join(", ")}.
-          </p>}
-          {decision.unresolved.length > 0 && <p className="text-muted-foreground">
-            Still under review · {decision.unresolved.join(", ")}
-          </p>}
+          {!chosen && recommended && <p className="text-muted-foreground">{decision.reason}</p>}
         </div>
         <div className="flex max-w-full flex-col items-start gap-1.5 sm:items-end">
           <Button size="lg" className="h-auto min-h-[46px] max-w-full py-2 whitespace-normal wrap-anywhere"
@@ -238,13 +232,7 @@ export default function ProjectDecision({ decision, offers, projectId, refresh }
           {blocked && <p id="approve-vendor-reason" className="text-sm text-muted-foreground">{blocked}</p>}
         </div>
       </div>
-      <div className="flex flex-wrap items-center gap-2 text-muted-foreground">
-        {decision.revision_number == null ? <p>Approve a specification to start evaluating offers.</p>
-          : <p className="page-fact">Approved specification · Revision {decision.revision_number}</p>}
-        {chosen && <p className="page-fact font-semibold text-foreground">
-          Approved · {chosen.company_name} · Rev {chosen.revision_number}
-        </p>}
-      </div>
+      {decision.revision_number == null && <p className="text-muted-foreground">Approve a specification to start comparing quotes.</p>}
       <ErrorNotice error={action.error} />
     </section>
   )

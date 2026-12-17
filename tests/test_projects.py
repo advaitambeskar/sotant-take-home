@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from email import policy
 from email.parser import BytesParser
 from io import BytesIO
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 from zipfile import ZipFile
 
@@ -15,12 +15,15 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
+from psycopg.types.json import Jsonb
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from agents.vendor_preferences import DistanceFact, RelationshipFact, load_policy
-from backend import project_outreach, project_worker, vendor_store
+from agents.vendor_learning import FEATURE_VERSION, QUOTE_FEATURES
+from backend import project_demo_replies, project_learning, project_outreach, project_worker, vendor_store
 from backend.main import app
+from backend.project_evidence import EvidenceFact
 from backend.project_sourcing import requirement_changes
 
 
@@ -84,15 +87,23 @@ class ProjectWorkflowTests(unittest.TestCase):
         self.document_id = pdf.json()["id"]
         self.revisions = f"{self.base}/items/{self.item_id}/revisions"
 
-    def post(self, path, data=None, status=None):
-        response = self.client.post(path, json=data)
+    def post(self, path, data=None, status=None, persona=None):
+        headers = {"X-Sotant-Persona": persona} if persona else None
+        response = self.client.post(path, json=data, headers=headers)
         self.assertEqual(response.status_code, status or (201 if "/approve" not in path else 200), response.text)
         return response.json()
 
-    def get(self, path):
-        response = self.client.get(path)
+    def get(self, path, persona=None):
+        response = self.client.get(path, headers={"X-Sotant-Persona": persona} if persona else None)
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
+
+    def decide(self, selection_id, persona, decision="approved", note="", status=201):
+        return self.post(f"{self.base}/selections/{selection_id}/approvals",
+                         {"decision": decision, "note": note}, status, persona=persona)
+
+    def approval(self, persona=None):
+        return self.get(f"{self.base}/approvals", persona=persona)
 
     def make_draft(self, flow, *, document_version_ids=None):
         draft = self.post(self.revisions)
@@ -160,6 +171,137 @@ class ProjectWorkflowTests(unittest.TestCase):
         self.post(f"{self.base}/offers/{pending['id']}/select", {"rationale": "Superseded."}, 409)
         selected = self.post(f"{self.base}/offers/{confirmed['id']}/select", {"rationale": "Meets requirements."})
         self.assertIsNone(selected["preference_decision"]["signal"])
+
+    def test_personas_gate_sourcing_and_approve_selections_below_the_threshold(self):
+        self.assertEqual(self.client.get(self.base, headers={"X-Sotant-Persona": "intern"}).status_code, 400)
+        self.assertEqual(self.get("/api/personas", persona="legal")["current"], "legal")
+        for persona in ("legal", "finance", "director"):
+            self.post(f"{self.base}/items", {"name": "Valve"}, 403, persona=persona)
+            self.get(self.base, persona=persona)
+        revision = self.approve(self.make_draft(30))
+        offer = self.record_comparison_offer(self.base, self.item_id, revision, self.vendor_id, 450, 14)
+        self.post(f"{self.base}/offers/{offer['id']}/select", {"rationale": "Meets requirements."}, 403, persona="finance")
+        selected = self.post(f"{self.base}/offers/{offer['id']}/select", {"rationale": "Meets requirements."})
+        self.assertEqual(selected["selected_by"], "Dom (Procurement officer)")
+
+        pending = self.approval("legal")
+        entry = pending["items"][0]
+        self.assertEqual((entry["status"], entry["required_stages"], entry["open_stages"], entry["can_decide"]),
+                         ("pending", ["legal", "finance"], ["legal", "finance"], True))
+        self.assertEqual(float(entry["spend"]["amount"]), 450)
+        self.assertEqual(self.client.get(f"{self.base}/handoff").status_code, 409)
+        self.decide(entry["selection_id"], "procurement", status=403)
+        self.decide(entry["selection_id"], "director", status=409)
+
+        budget_path = f"{self.base}/budget"
+        self.assertEqual(self.client.put(budget_path, json={"amount": 400}, headers={"X-Sotant-Persona": "legal"})
+                         .status_code, 403)
+        self.assertEqual(self.client.put(budget_path, json={"amount": 400}, headers={"X-Sotant-Persona": "finance"})
+                         .status_code, 200)
+        self.assertTrue(self.approval()["budget"]["over_budget"])
+
+        legal = self.decide(entry["selection_id"], "legal", note="Warranty terms acceptable.")
+        self.assertEqual(self.decide(entry["selection_id"], "legal", note="Warranty terms acceptable.")["id"], legal["id"])
+        self.decide(entry["selection_id"], "legal", "returned", "Changed my mind.", status=409)
+        self.decide(entry["selection_id"], "finance")
+        self.assertEqual(self.approval()["items"][0]["status"], "approved")
+        self.assertIn("approval", [event["kind"] for event in self.get(self.base)["activity"]])
+        download = self.client.get(f"{self.base}/handoff")
+        self.assertEqual(download.status_code, 200, download.text if download.status_code != 200 else "")
+        with ZipFile(BytesIO(download.content)) as archive:
+            summary = archive.read("Procurement summary.md").decode()
+        self.assertIn("Legal approved by Terry (Legal counsel)", summary)
+        self.assertIn("Warranty terms acceptable.", summary)
+
+    def test_director_signs_off_large_spend_and_returns_restart_the_chain(self):
+        revision = self.approve(self.make_draft(30))
+        offer = self.record_comparison_offer(self.base, self.item_id, revision, self.vendor_id, 75000, 14)
+        path = f"{self.base}/offers/{offer['id']}/select"
+        first = self.post(path, {"rationale": "Only compliant offer."})
+        self.assertEqual(self.approval()["items"][0]["required_stages"], ["legal", "finance", "director"])
+        self.decide(first["id"], "director", status=409)
+        self.decide(first["id"], "legal")
+        self.decide(first["id"], "finance", "returned", status=422)
+        self.decide(first["id"], "finance", "returned", "Over the plant budget.")
+        returned = self.approval("director")["items"][0]
+        self.assertEqual((returned["status"], returned["can_decide"]), ("returned", False))
+        self.decide(first["id"], "director", status=409)
+
+        second = self.post(path, {"rationale": "Only compliant offer."})
+        self.assertNotEqual(second["id"], first["id"])
+        restarted = self.approval()["items"][0]
+        self.assertEqual((restarted["selection_id"], restarted["decisions"]), (second["id"], []))
+        self.decide(second["id"], "legal")
+        self.decide(second["id"], "finance")
+        self.assertTrue(self.approval("director")["items"][0]["can_decide"])
+        self.decide(second["id"], "director")
+        self.assertEqual(self.approval()["items"][0]["status"], "approved")
+
+    def test_decision_package_preserves_reply_history_and_rechecks_selection(self):
+        revision = self.approve(self.make_draft(30))
+        alternate_vendor = self.add_vendor("Alternate Pumps")
+        initial = self.record_comparison_offer(self.base, self.item_id, revision, self.vendor_id, 450, 14)
+        alternate = self.record_comparison_offer(self.base, self.item_id, revision, alternate_vendor, 500, 16)
+        decision_path = f"{self.base}/items/{self.item_id}/decision-package"
+        first = self.get(decision_path)["decision"]
+        self.assertEqual(first["recommendation"]["offer_id"], initial["id"])
+        initial_offer = next(offer for offer in self.get(self.base)["offers"] if offer["id"] == initial["id"])
+        thread = f"{self.base}/rfqs/{initial_offer['rfq_id']}"
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "mock"}):
+            reply = self.post(f"{thread}/messages", {
+                "direction": "inbound", "sent_at": datetime.now(UTC).isoformat(),
+                "body": "We agree to the specification. Revised price GBP 550. Delivery now takes 28 days.\n"
+                        "> Delivery takes 14 days.",
+            })
+        pending = self.get(decision_path)["decision"]
+        self.assertIsNone(pending["recommendation"])
+        self.post(f"{self.base}/offers/{initial['id']}/select", {"decision_token": first["token"]}, 409)
+
+        def fact(topic, status, excerpt, item_id=None):
+            return EvidenceFact(item_id=item_id or self.item_id, topic=topic, status=status, information=excerpt,
+                                source=0, excerpt=excerpt, requirement_id=None)
+
+        evidence = project_worker.EvidenceReplyAnalysis(summary="The vendor revised its offer.", facts=[], questions=[],
+            evidence=[
+                fact("specification", "confirmed", "We agree to the specification."),
+                fact("price", "changed", "Revised price GBP 550."),
+                fact("delivery", "changed", "Delivery now takes 28 days."),
+                fact("delivery", "confirmed", "Delivery takes 14 days."),
+                fact("price", "confirmed", "Revised price GBP 550.", item_id=self.item_id + 99),
+            ])
+        with patch("backend.project_worker.model_result", return_value=evidence):
+            self.assertTrue(project_worker.run_once(self.database_url))
+        reviewed = self.get(decision_path)["decision"]
+        vendor = next(entry for entry in reviewed["candidates"] if entry["company_name"] == "Example Pumps")
+        self.assertEqual(vendor["comparison"]["status"], "reply_review")
+        self.assertEqual([entry["topic"] for entry in vendor["current"]], ["specification", "price", "delivery"])
+        self.assertEqual(vendor["history"][0]["message_id"], reply["id"])
+        self.assertEqual(vendor["history"][1]["message_id"], initial["message_id"])
+        self.post(f"{self.base}/offers/{initial['id']}/select", {"rationale": "Original terms."}, 409)
+
+        self.post(f"{self.base}/offers", {
+            "issue_id": initial["issue_id"], "item_id": self.item_id, "message_id": reply["id"],
+            "assessments": initial["assessments"], "comparison_terms": {
+                "price": {"amount": 550, "currency": "GBP", "basis": "item_total", "evidence": "Revised price GBP 550."},
+                "delivery": {"kind": "days_from_order", "days": 28, "evidence": "Delivery now takes 28 days."},
+            },
+        })
+        current = self.get(decision_path)["decision"]
+        self.assertEqual(current["recommendation"]["offer_id"], alternate["id"])
+        select_path = f"{self.base}/offers/{alternate['id']}/select"
+        selection = self.post(select_path, {"decision_token": current["token"]})
+        self.assertEqual(self.post(select_path, {"decision_token": current["token"]})["id"], selection["id"])
+        saved = selection["preference_decision"]["decision_package"]
+        self.assertEqual(saved["recommendation"]["offer_id"], alternate["id"])
+        self.assertEqual(saved["revision_id"], revision["id"])
+
+        newer = self.approve(self.make_draft(35))
+        updated = self.get(decision_path)["decision"]
+        self.assertEqual(updated["revision_id"], newer["id"])
+        self.assertIsNone(updated["recommendation"])
+        vendor = next(entry for entry in updated["candidates"] if entry["company_name"] == "Example Pumps")
+        self.assertEqual(vendor["current"], [])
+        self.assertEqual(vendor["history"][0]["facts"][2]["excerpt"], "Delivery now takes 28 days.")
 
     def test_finalized_choices_learn_across_projects_and_replacements_supersede(self):
         other_vendor = self.add_vendor("Budget Pumps")
@@ -231,6 +373,98 @@ class ProjectWorkflowTests(unittest.TestCase):
         self.assertEqual(ranked[0]["preference_criteria"], ["proximity"])
         self.assertEqual(ranked[0]["open_requirements"], ["Minimum flow 30 cubic metres per hour"])
         self.assertTrue(all(entry["rfq_id"] for entry in ranked))
+        snapshot = result["selection_snapshot"]
+        self.assertEqual(next(row for row in snapshot["assessed"] if row["vendor_id"] == conflict)["exclusion"],
+                         "mandatory_conflict")
+        self.assertEqual(snapshot["selected"], [entry["supplier_id"] for entry in ranked])
+
+    def test_autopilot_reuses_rfq_when_the_best_contact_for_a_supplier_changes(self):
+        path = f"{self.base}/items/{self.item_id}/match-vendors"
+
+        def assess(schema, instructions, inputs):
+            self.assertEqual(schema, project_worker.VendorSelection)
+            self.assertEqual(len(inputs["vendors"]), 1)
+            supplier = inputs["vendors"][0]
+            return project_worker.VendorSelection(vendors=[project_worker.SelectedVendor(
+                vendor_id=supplier["vendor_id"], fit="strong", reason=f"Pump equipment from contact {supplier['vendor_id']}",
+                requirements=[],
+                evidence=[project_worker.VendorEvidence(label="Source category", excerpt="Pump equipment")],
+            )])
+
+        spec = self.make_draft(30)
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test"}), patch(
+            "backend.project_worker.model_result", side_effect=assess,
+        ):
+            self.approve(spec)
+            initial = self.post(path, status=202)
+            self.assertEqual(initial, self.post(path, status=202))
+            self.assertTrue(project_worker.run_once(self.database_url))
+            self.assertTrue(project_worker.run_once(self.database_url))
+            better_contact = self.add_vendor(" EXAMPLE   PUMPS ", "Pump equipment, flow in cubic metres per hour")
+            self.post(path, status=202)
+            self.assertTrue(project_worker.run_once(self.database_url))
+            self.assertFalse(project_worker.run_once(self.database_url))
+        workspace = self.get(self.base)
+        self.assertEqual(len(workspace["rfqs"]), 1)
+        latest = next(run["result"] for run in workspace["runs"] if run["kind"] == "match_vendors")
+        self.assertEqual(latest["vendors"][0]["vendor_id"], better_contact)
+        self.assertEqual(latest["vendors"][0]["rfq_id"], workspace["rfqs"][0]["id"])
+        manual_vendor = self.add_vendor("Manual Pumps")
+        manual = self.post(f"{self.base}/rfqs", {"subject": "Manual RFQ", "item_id": self.item_id, "vendor_id": manual_vendor})
+        scoped_url = f"{self.base}?item_id={self.item_id}&run_cursor={initial['id']}"
+        scoped = self.get(scoped_url)
+        self.assertFalse(any(run["kind"] == "match_vendors" for run in scoped["runs"]))
+        rfqs = {rfq["id"]: rfq for rfq in scoped["rfqs"]}
+        evidence = rfqs[workspace["rfqs"][0]["id"]]["selection_evidence"]
+        self.assertEqual(evidence["reason"], f"Pump equipment from contact {self.vendor_id}")
+        self.assertEqual(evidence["revision_number"], 1)
+        self.assertEqual(evidence["evidence"], [{"label": "Source category", "text": "Pump equipment"}])
+        self.assertNotIn("selection_evidence", rfqs[manual["id"]])
+        with vendor_store.connect(self.database_url) as db:
+            self.assertEqual(db.execute("SELECT count(*) AS count FROM suppliers").fetchone()["count"], 2)
+            self.assertEqual(db.execute("SELECT count(*) AS count FROM project_drafts").fetchone()["count"], 1)
+            self.assertEqual(db.execute("SELECT count(*) AS count FROM project_deliveries").fetchone()["count"], 0)
+
+    def test_training_observes_only_issued_rfq_windows_for_the_original_spec(self):
+        revision = self.approve(self.make_draft(30))
+        self.record_comparison_offer(self.base, self.item_id, revision, self.vendor_id, 1000, 7)
+        silent = self.add_vendor("Silent Pumps")
+        silent_rfq = self.post(f"{self.base}/rfqs", {"subject": "Pump quote", "vendor_id": silent})
+        self.post(f"{self.base}/rfqs/{silent_rfq['id']}/issues", {"revision_ids": [revision["id"]]})
+        draft_vendor = self.add_vendor("Draft Pumps")
+        self.post(f"{self.base}/rfqs", {"subject": "Draft RFQ", "vendor_id": draft_vendor})
+        now = datetime.now(UTC)
+        with vendor_store.connect(self.database_url) as db:
+            self.assertEqual(project_learning.observed_outreach(db, now), [])
+            completed = project_learning.observed_outreach(db, now + timedelta(days=15))
+            self.assertCountEqual([entry["usable"] for entry in completed], [True, False])
+        self.approve(self.make_draft(40))
+        with vendor_store.connect(self.database_url) as db:
+            self.assertEqual(project_learning.observed_outreach(db, now + timedelta(days=15)), [])
+
+    def test_quote_ranker_defaults_to_shadow_and_requires_a_gated_pilot(self):
+        revision = self.approve(self.make_draft(30))
+        competitor = self.add_vendor("Budget Pumps")
+        faster = self.record_comparison_offer(self.base, self.item_id, revision, self.vendor_id, 1200, 7)
+        slower = self.record_comparison_offer(self.base, self.item_id, revision, competitor, 1000, 14)
+        artifact = {"version": "test", "feature_version": FEATURE_VERSION, "intercept": 0,
+                    "coefficients": dict.fromkeys(QUOTE_FEATURES, 0) | {"delivery": 3},
+                    "evaluation": {"pilot_ready": True}}
+        with vendor_store.connect(self.database_url) as db:
+            db.execute("INSERT INTO vendor_ranking_models (kind, artifact) VALUES ('quotes', %s)", (Jsonb(artifact),))
+        with patch.dict(os.environ, {"VENDOR_QUOTES_PILOT_PROJECTS": ""}):
+            offers = self.get(self.base)["offers"]
+            self.assertEqual([row["comparison"]["score"] for row in offers], [50, 50])
+            selected = self.post(f"{self.base}/offers/{faster['id']}/select", {
+                "rationale": "Earlier delivery is worth the premium.", "deciding_criterion": "delivery",
+            })
+            learning = selected["preference_decision"]["learning"]
+            self.assertFalse(learning["shadow"]["active"])
+            self.assertEqual(learning["pairs"][0]["alternative_id"], slower["id"])
+        with patch.dict(os.environ, {"VENDOR_QUOTES_PILOT_PROJECTS": self.base.rsplit("/", 1)[-1]}):
+            offers = {row["id"]: row["comparison"] for row in self.get(self.base)["offers"]}
+            self.assertGreater(offers[faster["id"]]["score"], offers[slower["id"]]["score"])
+            self.assertTrue(offers[faster["id"]]["ranking_active"])
 
     def test_revision_and_pdf_metadata_for_the_specification_workspace(self):
         path = f"{self.base}/document-versions/{self.document_id}"
@@ -313,6 +547,11 @@ class ProjectWorkflowTests(unittest.TestCase):
         self.assertEqual(details["issues"][1]["items"][0]["revision_id"], original["id"])
         self.assertEqual(self.get(self.base)["offers"][0]["revision_id"], original["id"])
         self.post(f"{self.base}/offers/{offer['id']}/select", {"rationale": "Select the old scope again."}, 409)
+        self.assertEqual(self.client.get(f"{self.base}/handoff").status_code, 409)
+        selection = self.approval()["items"][0]
+        self.assertEqual(selection["required_stages"], ["legal", "finance", "director"])
+        for persona in ("legal", "finance", "director"):
+            self.decide(selection["selection_id"], persona)
         download = self.client.get(f"{self.base}/handoff")
         self.assertEqual(download.status_code, 200, download.text if download.status_code != 200 else "")
         with ZipFile(BytesIO(download.content)) as archive:
@@ -598,7 +837,9 @@ class ProjectWorkflowTests(unittest.TestCase):
             self.assertIn("Delivery location: Riverbank plant", draft["body"])
             self.assertIn("Required delivery date: 2027-02-01", draft["body"])
             self.assertIn("Attachments: Technical Specification Sheets – Feed pump", draft["body"])
-            self.assertNotIn("Minimum flow per document", draft["body"])
+            self.assertIn("Please explicitly confirm these mandatory requirements:", draft["body"])
+            self.assertIn("Minimum flow per document 1", draft["body"])
+            self.assertIn("Minimum flow per document 2", draft["body"])
             self.assertCountEqual(
                 [(part.get_filename(), part.get_content_type(), part.get_payload(decode=True))
                  for part in initial.iter_attachments()],
@@ -777,6 +1018,221 @@ class ProjectWorkflowTests(unittest.TestCase):
         older = self.get(f"{spare_workspace}&run_cursor={spare_data['next_run_cursor']}")
         self.assertEqual([run["item_id"] for run in older["runs"]], [spare_id] * 6)
         self.assertEqual({entry["kind"] for entry in spare_data["activity"]}, {"spec"})
+
+    def demo_rfq(self, mode):
+        account = "buyer@gmail.com"
+        vendor = "buyer+vendor@gmail.com" if mode == "alias" else "vendor@gmail.com"
+        self.enterContext(patch.dict(os.environ, {
+            "GOOGLE_DEMO_EMAIL": account, "DEMO_VENDOR_MODE": mode, "DEMO_VENDOR_EMAIL": vendor,
+        }))
+        config = project_demo_replies.load_config(account)
+        with vendor_store.connect(self.database_url) as db:
+            db.execute("UPDATE vendors SET contact_email = %s, email_key = %s WHERE id = %s",
+                       (vendor, vendor, self.vendor_id))
+        approved = self.approve(self.make_draft(30))
+        rfq = self.post(f"{self.base}/rfqs", {"subject": "Pump RFQ", "vendor_id": self.vendor_id})
+        path = f"{self.base}/rfqs/{rfq['id']}"
+        self.post(f"{path}/draft", {"revision_ids": [approved["id"]]}, 202)
+        self.assertTrue(project_worker.run_once(self.database_url))
+        draft, = self.get(path)["drafts"]
+        return account, config, path, draft
+
+    def send_demo_buyer_draft(self, account, config, draft, provider_id, messages):
+        self.post(f"{self.base}/drafts/{draft['id']}/send", {"edit_version": draft["edit_version"]}, 202)
+        send_result = {"provider_id": provider_id, "thread_id": "buyer-thread"}
+        with patch("backend.project_mail.send_message", return_value=send_result), patch(
+            "backend.project_mail.read_thread", return_value=messages,
+        ):
+            self.assertTrue(project_outreach.process_delivery(self.database_url, account, demo_config=config))
+        with vendor_store.connect(self.database_url) as db:
+            delivery = db.execute("""
+                SELECT d.*, r.project_id FROM project_deliveries d JOIN project_rfqs r ON r.id = d.rfq_id
+                WHERE d.draft_id = %s
+            """, (draft["id"],)).fetchone()
+        # A duplicate Gmail confirmation should not enqueue a second demo job or update the draft again.
+        project_outreach.confirm_delivery(self.database_url, delivery, send_result, demo_config=config)
+        return delivery
+
+    def demo_job(self, delivery_id, *, due=False):
+        with vendor_store.connect(self.database_url) as db:
+            if due:
+                db.execute("UPDATE project_demo_replies SET next_check = now() WHERE delivery_id = %s", (delivery_id,))
+            return db.execute("SELECT * FROM project_demo_replies WHERE delivery_id = %s", (delivery_id,)).fetchone()
+
+    def test_demo_alias_replies_to_rfq_clarification_and_spec_revision(self):
+        account, config, path, draft = self.demo_rfq("alias")
+        conversation = []
+        previous_reply = None
+        for fixture in (
+            ("rfq_draft", "partial_quote", "GBP 450 per unit, with delivery in 14 days."),
+            ("reply_follow_up", "complete_quote", "The warranty is 12 months. Price and lead time are unchanged."),
+            ("follow_up", "clarification", "Could you confirm the required inlet pressure for the revised pump?"),
+        ):
+            kind, scenario, body = fixture
+            with self.subTest(kind=kind):
+                self.assertEqual(draft["kind"], kind)
+                with patch("backend.project_demo_replies.choice", return_value=scenario):
+                    delivery = self.send_demo_buyer_draft(account, config, draft, kind, conversation)
+                job = self.demo_job(delivery["id"])
+                self.assertEqual(job["scenario"], scenario)
+                write_reply = Mock(return_value=body)
+                parent = {"subject": delivery["subject"], "internet_message_id": delivery["internet_message_id"]}
+                sent = {"provider_id": f"vendor-{kind}", "thread_id": "buyer-thread"}
+                with (
+                    patch("backend.project_mail.require_send_as") as check_alias,
+                    patch("backend.project_mail.reply_parent", return_value=parent),
+                    patch("backend.project_mail.send_message") as send,
+                    patch("backend.project_mail.find_sent", return_value=sent) as find,
+                ):
+                    if kind == "rfq_draft":
+                        send.side_effect = HTTPException(502, "Gmail timed out")
+                    else:
+                        send.return_value = sent
+                    self.assertTrue(project_demo_replies.process_one(self.database_url, account, config, write_reply))
+                    if kind == "rfq_draft":
+                        self.assertEqual(self.demo_job(delivery["id"], due=True)["status"], "sending")
+                        self.assertTrue(project_demo_replies.process_one(self.database_url, account, config, write_reply))
+                        find.assert_called_once_with(job["internet_message_id"], vendor_mailbox=False)
+                    send.assert_called_once()
+                    check_alias.assert_called_once_with(config.vendor_email)
+                    payload = send.call_args.args[0]
+                self.assertEqual(self.demo_job(delivery["id"])["status"], "sent")
+                write_reply.assert_called_once_with(project_demo_replies.SCENARIOS[scenario],
+                                                    delivery["body"], previous_reply)
+                wire = BytesParser(policy=policy.default).parsebytes(urlsafe_b64decode(payload["raw"]))
+                self.assertEqual(payload["threadId"], "buyer-thread")
+                self.assertEqual(str(wire["From"]), config.vendor_email)
+                self.assertEqual(str(wire["To"]), account)
+                self.assertEqual(str(wire["In-Reply-To"]), delivery["internet_message_id"])
+                self.assertEqual(str(wire["References"]), delivery["internet_message_id"])
+                self.assertEqual(str(wire["Message-ID"]), job["internet_message_id"])
+                self.assertEqual(wire.get_content().strip(), body)
+                conversation.extend([{
+                    "provider_id": kind, "sender": account, "body": delivery["body"], "direction": "outbound",
+                    "subject": delivery["subject"], "sent_at": delivery["attempted_at"], "attachments": [],
+                    "internet_message_id": delivery["internet_message_id"],
+                }, {
+                    "provider_id": sent["provider_id"], "sender": f"Demo vendor <{config.vendor_email}>", "body": body,
+                    "direction": "outbound", "subject": delivery["subject"], "sent_at": datetime.now(UTC),
+                    "attachments": [], "internet_message_id": job["internet_message_id"],
+                }])
+                duplicate = {**conversation[-1], "provider_id": sent["provider_id"] + "-copy"}
+                with patch("backend.project_mail.read_thread", return_value=[*conversation, duplicate]):
+                    self.assertTrue(project_outreach.poll_thread(self.database_url, account))
+                    refreshed = self.post(f"{path}/gmail/refresh", status=200)
+                    self.assertEqual(refreshed["imported"], 0)
+                detail = self.get(path)
+                replies = [message for message in detail["messages"] if message["direction"] == "inbound"]
+                self.assertEqual(sum(message["body"] == body for message in replies), 1)
+                questions = ["What warranty is included?"] if kind == "rfq_draft" else []
+                analysis = project_worker.ReplyAnalysis(summary=body, facts=[], questions=questions)
+                with patch("backend.project_worker.model_result", return_value=analysis):
+                    self.assertTrue(project_worker.run_once(self.database_url))
+                reviews = self.get(path)["reply_reviews"]
+                self.assertTrue(any(review["status"] == "succeeded" and review["result"]["summary"] == body
+                                    for review in reviews))
+                previous_reply = body
+                if kind == "rfq_draft":
+                    draft = next(entry for entry in self.get(path)["drafts"] if entry["kind"] == "reply_follow_up")
+                elif kind == "reply_follow_up":
+                    self.approve(self.make_draft(40))
+                    self.assertTrue(project_worker.run_once(self.database_url))
+                    draft = next(entry for entry in self.get(path)["drafts"] if entry["kind"] == "follow_up")
+
+    def test_demo_mailbox_waits_for_vendor_copy_and_reuses_generated_body(self):
+        account, config, path, draft = self.demo_rfq("mailbox")
+        with patch("backend.project_demo_replies.choice", return_value="decline"):
+            delivery = self.send_demo_buyer_draft(account, config, draft, "buyer-message", [])
+        write_reply = Mock(return_value="We don't have capacity to quote this request.")
+        vendor_parent = {"thread_id": "vendor-thread", "provider_id": "vendor-copy"}
+        parent = {"subject": delivery["subject"], "internet_message_id": delivery["internet_message_id"],
+                  "references": "<earlier@sotant.local>"}
+        with (
+            patch("backend.project_mail.find_message", side_effect=[None, vendor_parent]) as find,
+            patch("backend.project_mail.reply_parent", return_value=parent) as get_parent,
+            patch("backend.project_mail.send_message",
+                  return_value={"thread_id": "vendor-thread", "provider_id": "vendor-reply"}) as send,
+        ):
+            self.assertTrue(project_demo_replies.process_one(self.database_url, account, config, write_reply))
+            job = self.demo_job(delivery["id"], due=True)
+            self.assertEqual(job["status"], "queued")
+            self.assertEqual(job["body"], write_reply.return_value)
+            send.assert_not_called()
+            self.assertTrue(project_demo_replies.process_one(self.database_url, account, config, write_reply))
+        self.assertEqual(find.call_count, 2)
+        find.assert_called_with(delivery["internet_message_id"], vendor_mailbox=True)
+        self.assertEqual(get_parent.call_count, 2)
+        get_parent.assert_called_with("buyer-message")
+        write_reply.assert_called_once_with(project_demo_replies.SCENARIOS["decline"], delivery["body"], None)
+        send.assert_called_once()
+        self.assertTrue(send.call_args.kwargs["vendor_mailbox"])
+        self.assertEqual(send.call_args.args[0]["threadId"], "vendor-thread")
+        wire = BytesParser(policy=policy.default).parsebytes(urlsafe_b64decode(send.call_args.args[0]["raw"]))
+        self.assertEqual(str(wire["From"]), config.vendor_email)
+        self.assertEqual(str(wire["References"]), f"<earlier@sotant.local> {delivery['internet_message_id']}")
+        self.assertEqual(self.demo_job(delivery["id"])["status"], "sent")
+        self.assertEqual(self.get(path)["rfq"]["gmail_thread_id"], "buyer-thread")
+
+    def test_demo_close_cancels_queued_reply_including_after_reopen(self):
+        account, config, path, draft = self.demo_rfq("alias")
+        delivery = self.send_demo_buyer_draft(account, config, draft, "buyer-message", [])
+        self.assertEqual(self.client.patch(path, json={"closed": True}).status_code, 200)
+        self.assertEqual(self.client.patch(path, json={"closed": False}).status_code, 200)
+        with patch("backend.project_mail.send_message") as send:
+            self.assertFalse(project_demo_replies.process_one(self.database_url, account, config, Mock()))
+            send.assert_not_called()
+        self.assertEqual(self.demo_job(delivery["id"])["status"], "cancelled")
+
+    def test_demo_gmail_timeout_expires_without_resending(self):
+        account, config, _, draft = self.demo_rfq("alias")
+        delivery = self.send_demo_buyer_draft(account, config, draft, "buyer-message", [])
+        parent = {"subject": delivery["subject"], "internet_message_id": delivery["internet_message_id"]}
+        write_reply = Mock(return_value="We can quote GBP 450 per unit.")
+        with (
+            patch("backend.project_mail.require_send_as"),
+            patch("backend.project_mail.reply_parent", return_value=parent),
+            patch("backend.project_mail.send_message", side_effect=HTTPException(502, "Timed out")) as send,
+            patch("backend.project_mail.find_sent", return_value=None) as find,
+        ):
+            self.assertTrue(project_demo_replies.process_one(self.database_url, account, config, write_reply))
+            self.demo_job(delivery["id"], due=True)
+            with vendor_store.connect(self.database_url) as db:
+                db.execute("UPDATE project_demo_replies SET send_started_at = now() - interval '6 minutes'")
+            with self.assertLogs("backend.project_demo_replies", level="WARNING"):
+                self.assertTrue(project_demo_replies.process_one(self.database_url, account, config, write_reply))
+            self.assertFalse(project_demo_replies.process_one(self.database_url, account, config, write_reply))
+        self.assertEqual(self.demo_job(delivery["id"])["status"], "unconfirmed")
+        send.assert_called_once()
+        find.assert_called_once()
+        write_reply.assert_called_once()
+
+    def test_demo_ignores_other_recipients_reminders_and_gmail_only_messages(self):
+        account, config, path, draft = self.demo_rfq("alias")
+        other_vendor = project_demo_replies.Config("alias", "buyer+other@gmail.com")
+        delivery = self.send_demo_buyer_draft(account, other_vendor, draft, "buyer-message", [])
+        self.assertIsNone(self.demo_job(delivery["id"]))
+        with vendor_store.connect(self.database_url) as db:
+            db.execute("UPDATE project_rfq_issues SET sent_at = now() - interval '73 hours'")
+            db.execute("UPDATE project_messages SET sent_at = now() - interval '73 hours'")
+        original = {
+            "provider_id": "buyer-message", "sender": account, "body": delivery["body"], "direction": "outbound",
+            "subject": delivery["subject"], "sent_at": datetime.now(UTC) - timedelta(hours=73), "attachments": [],
+            "internet_message_id": delivery["internet_message_id"],
+        }
+        with (
+            patch("backend.project_mail.read_thread", return_value=[original]) as read_thread,
+            patch("backend.project_mail.send_message",
+                  return_value={"provider_id": "reminder", "thread_id": "buyer-thread"}),
+        ):
+            self.assertTrue(project_outreach.poll_thread(self.database_url, account))
+            self.assertTrue(project_outreach.process_delivery(self.database_url, account, demo_config=config))
+            read_thread.return_value = [original, {
+                **original, "provider_id": "manual", "sent_at": datetime.now(UTC),
+                "internet_message_id": "<manual@gmail.com>",
+            }]
+            self.assertEqual(self.post(f"{path}/gmail/refresh", status=200)["imported"], 1)
+        with vendor_store.connect(self.database_url) as db:
+            self.assertIsNone(db.execute("SELECT delivery_id FROM project_demo_replies").fetchone())
 
     def test_gmail_reconciliation_and_reply_cancel_a_queued_reminder(self):
         account = "buyer@example.invalid"

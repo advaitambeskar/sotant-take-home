@@ -126,6 +126,33 @@ def add_outreach_actions(db: psycopg.Connection, rfqs: list[dict], item_id: int)
                                     key=lambda action: (priority[action["kind"]], action["created_at"]))
 
 
+def add_selection_evidence(db: psycopg.Connection, project_id: int, item_id: int, rfqs: list[dict]) -> None:
+    if not rfqs:
+        return
+    by_id = {record["id"]: record for record in rfqs}
+    matches = db.execute("""
+        SELECT DISTINCT ON ((matched.vendor->>'rfq_id')::bigint) (matched.vendor->>'rfq_id')::bigint AS rfq_id,
+               spec.number AS revision_number, matched.vendor
+        FROM project_runs run
+        CROSS JOIN LATERAL jsonb_array_elements(run.result->'vendors') AS matched(vendor)
+        LEFT JOIN item_spec_revisions spec ON spec.item_id = %s
+            AND spec.id = (run.result->>'revision_id')::bigint
+        WHERE run.project_id = %s AND run.kind = 'match_vendors' AND run.status = 'succeeded'
+          AND COALESCE(run.result->>'item_id', run.input->>'item_id') = %s
+          AND (matched.vendor->>'rfq_id')::bigint = ANY(%s::bigint[])
+          AND matched.vendor->'evidence' <> '[]'::jsonb
+        ORDER BY rfq_id, COALESCE(run.finished_at, run.created_at), run.id
+    """, (item_id, project_id, str(item_id), list(by_id))).fetchall()
+    for match in matches:
+        vendor = match["vendor"]
+        by_id[match["rfq_id"]]["selection_evidence"] = {"revision_number": match["revision_number"], **{
+            key: vendor[key] for key in (
+                "reason", "capability_fit", "evidence", "source_url", "source_sheet", "source_row",
+                "preference_facts", "preference_criteria", "open_mandatory_requirements", "open_requirements",
+            ) if key in vendor
+        }}
+
+
 def rfq_detail(db: psycopg.Connection, record: dict) -> dict:
     rfq_id = record["id"]
     issues = db.execute("""
@@ -182,20 +209,38 @@ def queue_selected_vendors(db: psycopg.Connection, project_id: int, result: dict
     subject = f"RFQ: {' '.join(specs[0]['item_name'].split())}"[:200]
     for vendor in result["vendors"]:
         record = db.execute("""
-            INSERT INTO project_rfqs (project_id, vendor_id, subject, outreach_item_id)
-            VALUES (%s, %s, %s, %s)
-            ON CONFLICT (outreach_item_id, vendor_id) DO NOTHING RETURNING id
-        """, (project_id, vendor["vendor_id"], subject, item_id)).fetchone()
+            SELECT r.id, r.closed_at, v.contact_email, EXISTS (
+                SELECT FROM project_rfq_issues WHERE rfq_id = r.id
+            ) AS issued
+            FROM project_rfqs r JOIN vendors v ON v.id = r.vendor_id
+            WHERE r.project_id = %s AND v.supplier_id = (SELECT supplier_id FROM vendors WHERE id = %s)
+              AND (r.outreach_item_id = %s OR r.item_id = %s OR EXISTS (
+                  SELECT FROM project_rfq_issues issue JOIN project_rfq_issue_items ii ON ii.issue_id = issue.id
+                  WHERE issue.rfq_id = r.id AND ii.item_id = %s
+              ))
+            ORDER BY issued DESC, r.closed_at IS NULL DESC, (r.outreach_item_id IS NOT NULL) DESC, r.id LIMIT 1
+        """, (project_id, vendor["vendor_id"], item_id, item_id, item_id)).fetchone()
         if record is None:
             record = db.execute("""
-                SELECT id, closed_at FROM project_rfqs WHERE outreach_item_id = %s AND vendor_id = %s
-            """, (item_id, vendor["vendor_id"])).fetchone()
+                INSERT INTO project_rfqs (project_id, vendor_id, subject, outreach_item_id)
+                VALUES (%s, %s, %s, %s) RETURNING id, closed_at
+            """, (project_id, vendor["vendor_id"], subject, item_id)).fetchone()
         vendor["rfq_id"] = record["id"]
-        if record.get("closed_at") or db.execute(
-            "SELECT id FROM project_rfq_issues WHERE rfq_id = %s LIMIT 1", (record["id"],)
-        ).fetchone():
+        if record.get("contact_email"):
+            vendor["rfq_contact_email"] = record["contact_email"]
+        if record["closed_at"] or record.get("issued"):
             continue
-        enqueue(db, project_id, "rfq_draft", {"items": specs}, rfq_id=record["id"],
+        existing = db.execute("""
+            SELECT run.id FROM project_runs run LEFT JOIN project_drafts draft ON draft.run_id = run.id
+            WHERE run.rfq_id = %s AND run.kind = 'rfq_draft'
+              AND run.input->'items' @> jsonb_build_array(jsonb_build_object('revision_id', %s::bigint))
+              AND (run.status IN ('queued', 'running', 'failed') OR draft.status IN ('ready', 'dismissed'))
+            LIMIT 1
+        """, (record["id"], revision_id)).fetchone()
+        if existing:
+            continue
+        enqueue(db, project_id, "rfq_draft", {"items": specs,
+                "open_mandatory_requirements": vendor.get("open_mandatory_requirements", [])}, rfq_id=record["id"],
                 run_key=f"outreach:{record['id']}:{revision_id}")
 
 
@@ -363,9 +408,14 @@ def record_issue(
     if sent_at is None:
         sent_at = datetime.now(UTC)
     issue = db.execute("""
-        INSERT INTO project_rfq_issues (rfq_id, draft_id, message_id, recipient, sent_at)
-        VALUES (%s, %s, %s, %s, %s) RETURNING *
-    """, (record["id"], draft_id, message_id, record["contact_email"], sent_at)).fetchone()
+        INSERT INTO project_rfq_issues (rfq_id, draft_id, message_id, recipient, sent_at, response_due_at)
+        SELECT rfq_id, draft_id, message_id, recipient, sent_at,
+               CASE WHEN (deadline + 1)::timestamp AT TIME ZONE 'UTC' > sent_at
+                    THEN (deadline + 1)::timestamp AT TIME ZONE 'UTC' ELSE sent_at + interval '336 hours' END
+        FROM (VALUES (%s::bigint, %s::bigint, %s::bigint, %s::text, %s::timestamptz, %s::date))
+             AS issuance(rfq_id, draft_id, message_id, recipient, sent_at, deadline)
+        RETURNING *
+    """, (record["id"], draft_id, message_id, record["contact_email"], sent_at, record["deadline"])).fetchone()
     with db.cursor() as cursor:
         cursor.executemany("""
             INSERT INTO project_rfq_issue_items (issue_id, item_id, revision_id) VALUES (%s, %s, %s)
@@ -408,7 +458,7 @@ def offers(db: psycopg.Connection, project_id: int, item_id: int | None = None) 
     return db.execute("""
         SELECT o.*, r.id AS rfq_id, v.company_name, i.name AS item_name, s.number AS revision_number,
                s.id AS revision_id, s.requirements, s.document_version_ids,
-               current_spec.id AS latest_approved_revision_id,
+               current_spec.id AS latest_approved_revision_id, source.sent_at AS source_sent_at,
                COALESCE(decision.offer_id = o.id, false) AS selected,
                CASE WHEN decision.offer_id = o.id THEN decision.rationale END AS selection_rationale
         FROM project_offers o JOIN project_items i ON i.id = o.item_id
@@ -416,6 +466,7 @@ def offers(db: psycopg.Connection, project_id: int, item_id: int | None = None) 
         JOIN vendors v ON v.id = r.vendor_id
         JOIN project_rfq_issue_items ii ON ii.issue_id = o.issue_id AND ii.item_id = i.id
         JOIN item_spec_revisions s ON s.id = ii.revision_id
+        LEFT JOIN project_messages source ON source.id = o.message_id
         LEFT JOIN LATERAL (
             SELECT id FROM item_spec_revisions WHERE item_id = i.id AND approved_at IS NOT NULL
             ORDER BY number DESC LIMIT 1

@@ -1,6 +1,7 @@
 import { StrictMode, type ReactNode } from "react"
 import { createRoot } from "react-dom/client"
 import Playground from "@/App"
+import ApprovalsPage from "@/ApprovalsPage"
 import ProjectsPage, { NewProjectPage } from "@/ProjectsPage"
 import ProjectWorkspace from "@/ProjectWorkspace"
 import { itemSections, projectItemPath, projectItemSectionPath, projectItemsPath } from "@/projectApi"
@@ -25,6 +26,7 @@ const projectsPage: Page = { title: "Projects", content: <ProjectsPage />, secti
 const pages: Record<string, Page | undefined> = {
   "/": projectsPage,
   "/vendors": vendorPage,
+  "/approvals": { title: "Approvals", content: <ApprovalsPage />, section: "approvals" },
   "/project": projectsPage,
   "/project/new": {
     title: "Create a new project",

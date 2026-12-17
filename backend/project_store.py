@@ -131,8 +131,10 @@ CREATE TABLE IF NOT EXISTS project_rfq_issues (
     draft_id BIGINT UNIQUE REFERENCES project_drafts(id),
     message_id BIGINT UNIQUE REFERENCES project_messages(id),
     recipient TEXT NOT NULL,
-    sent_at TIMESTAMPTZ NOT NULL
+    sent_at TIMESTAMPTZ NOT NULL,
+    response_due_at TIMESTAMPTZ
 );
+ALTER TABLE project_rfq_issues ADD COLUMN IF NOT EXISTS response_due_at TIMESTAMPTZ;
 CREATE TABLE IF NOT EXISTS project_rfq_issue_items (
     issue_id BIGINT NOT NULL REFERENCES project_rfq_issues(id),
     item_id BIGINT NOT NULL REFERENCES project_items(id),
@@ -168,6 +170,28 @@ ALTER TABLE project_deliveries ADD COLUMN IF NOT EXISTS attachment_version_ids J
 CREATE INDEX IF NOT EXISTS project_deliveries_check_idx ON project_deliveries(next_check)
     WHERE status IN ('queued', 'sending');
 ALTER TABLE project_deliveries ADD COLUMN IF NOT EXISTS attempted_at TIMESTAMPTZ;
+CREATE TABLE IF NOT EXISTS project_demo_replies (
+    delivery_id BIGINT PRIMARY KEY REFERENCES project_deliveries(id),
+    rfq_id BIGINT NOT NULL REFERENCES project_rfqs(id),
+    buyer_thread_id TEXT NOT NULL,
+    buyer_provider_id TEXT NOT NULL,
+    vendor_email TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('alias', 'mailbox')),
+    scenario TEXT NOT NULL,
+    internet_message_id TEXT NOT NULL UNIQUE,
+    body TEXT,
+    status TEXT NOT NULL DEFAULT 'queued'
+        CHECK (status IN ('queued', 'sending', 'sent', 'failed', 'cancelled', 'unconfirmed')),
+    attempt INTEGER NOT NULL DEFAULT 0,
+    next_check TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    send_started_at TIMESTAMPTZ,
+    sender_thread_id TEXT,
+    error TEXT
+);
+CREATE INDEX IF NOT EXISTS project_demo_replies_check_idx ON project_demo_replies(next_check)
+    WHERE status IN ('queued', 'sending');
+CREATE INDEX IF NOT EXISTS project_demo_replies_rfq_idx ON project_demo_replies(rfq_id, created_at, delivery_id);
 CREATE TABLE IF NOT EXISTS project_offers (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     issue_id BIGINT NOT NULL,
@@ -195,6 +219,10 @@ CREATE TABLE IF NOT EXISTS project_selections (
 );
 ALTER TABLE project_offers ADD COLUMN IF NOT EXISTS comparison_terms JSONB NOT NULL DEFAULT '{}';
 ALTER TABLE project_selections ADD COLUMN IF NOT EXISTS preference_decision JSONB;
+CREATE TABLE IF NOT EXISTS vendor_ranking_models (
+    kind TEXT PRIMARY KEY CHECK (kind IN ('outreach', 'quotes')),
+    artifact JSONB NOT NULL
+);
 CREATE INDEX IF NOT EXISTS project_items_project_idx ON project_items(project_id);
 CREATE INDEX IF NOT EXISTS project_documents_project_idx ON project_documents(project_id);
 CREATE INDEX IF NOT EXISTS project_rfq_project_idx ON project_rfqs(project_id);
@@ -208,6 +236,18 @@ CREATE INDEX IF NOT EXISTS project_runs_quotes_rfq_idx ON project_runs(rfq_id)
     WHERE kind = 'extract_quote' AND status = 'succeeded';
 CREATE INDEX IF NOT EXISTS project_offers_item_idx ON project_offers(item_id);
 CREATE INDEX IF NOT EXISTS project_selections_offer_idx ON project_selections(offer_id);
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS budget_amount NUMERIC(18, 2) CHECK (budget_amount >= 0);
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS budget_currency TEXT NOT NULL DEFAULT 'GBP';
+CREATE TABLE IF NOT EXISTS project_approvals (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    selection_id BIGINT NOT NULL REFERENCES project_selections(id),
+    stage TEXT NOT NULL CHECK (stage IN ('legal', 'finance', 'director')),
+    decision TEXT NOT NULL CHECK (decision IN ('approved', 'returned')),
+    note TEXT NOT NULL DEFAULT '',
+    decided_by TEXT NOT NULL,
+    decided_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (selection_id, stage)
+);
 """
 
 
@@ -392,9 +432,18 @@ def workspace(
             JOIN project_rfqs r ON r.id = issue.rfq_id JOIN vendors v ON v.id = r.vendor_id
             CROSS JOIN scope
             WHERE i.project_id = %s AND (scope.item_id IS NULL OR i.id = scope.item_id)
+            UNION ALL
+            SELECT 'approval', initcap(a.stage) || CASE WHEN a.decision = 'approved' THEN ' approved ' ELSE ' returned ' END
+                || v.company_name || ' for ' || i.name || ' · ' || a.decided_by, a.decided_at, i.id, r.id
+            FROM project_approvals a JOIN project_selections sel ON sel.id = a.selection_id
+            JOIN project_offers o ON o.id = sel.offer_id
+            JOIN project_items i ON i.id = o.item_id JOIN project_rfq_issues issue ON issue.id = o.issue_id
+            JOIN project_rfqs r ON r.id = issue.rfq_id JOIN vendors v ON v.id = r.vendor_id
+            CROSS JOIN scope
+            WHERE i.project_id = %s AND (scope.item_id IS NULL OR i.id = scope.item_id)
         )
         SELECT * FROM events ORDER BY at DESC, label LIMIT 50
-    """, (item_id, item_rfq_ids, project_id, project_id, project_id, project_id, project_id)).fetchall()
+    """, (item_id, item_rfq_ids, project_id, project_id, project_id, project_id, project_id, project_id)).fetchall()
     return {
         "project": details, "items": items, "revisions": specs, "documents": documents,
         "runs": runs[:50], "next_run_cursor": runs[49]["id"] if len(runs) > 50 else None, "activity": activity,

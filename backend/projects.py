@@ -9,11 +9,12 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints,
 from psycopg.types.json import Jsonb
 
 from backend import project_preferences as preferences
+from backend.personas import CurrentPersona, procurement_writes
 from backend import project_sourcing as sourcing
 from backend import project_store as store
 from backend.project_documents import EXTRACTION_PAGES, MAX_PDF_BYTES, SPEC_PACKAGE_BYTES, SPEC_PACKAGE_PAGES, save_pdf
 
-router = APIRouter(prefix="/api/projects", tags=["Projects"])
+router = APIRouter(prefix="/api/projects", tags=["Projects"], dependencies=[Depends(procurement_writes)])
 Db = Annotated[Connection, Depends(store.database_session, scope="function")]
 Id = Annotated[int, Path(gt=0, le=2**63 - 1)]
 RecordId = Annotated[int, Field(gt=0, le=2**63 - 1)]
@@ -83,10 +84,6 @@ class AcceptInput(Input):
     index: Annotated[int, Field(ge=0)]
 
 
-def actor() -> str:
-    return os.getenv("GOOGLE_DEMO_EMAIL", "").strip() or "Local user"
-
-
 @router.get("")
 def list_projects(db: Db) -> dict:
     return {"items": db.execute("SELECT id, name, created_at FROM projects ORDER BY id DESC").fetchall()}
@@ -111,7 +108,8 @@ def get_workspace(
     if item_id is not None:
         rfqs = [rfq for rfq in rfqs if item_id in rfq["item_ids"]]
         sourcing.add_outreach_actions(db, rfqs, item_id)
-    company = preferences.company_preferences(db)
+        sourcing.add_selection_evidence(db, project_id, item_id, rfqs)
+    company = preferences.company_preferences(db, project_id)
     preferences.compare_quotes(company, project_id, offers)
     return {
         **store.workspace(db, details, run_cursor, item_id=item_id, item_rfq_ids=[rfq["id"] for rfq in rfqs]),
@@ -226,10 +224,12 @@ def revision_impact(project_id: Id, item_id: Id, revision_id: Id, db: Db) -> dic
 
 
 @router.post("/{project_id}/items/{item_id}/revisions/{revision_id}/approve")
-def approve_revision(project_id: Id, item_id: Id, revision_id: Id, payload: EditVersion, db: Db) -> dict:
+def approve_revision(
+    project_id: Id, item_id: Id, revision_id: Id, payload: EditVersion, db: Db, persona: CurrentPersona,
+) -> dict:
     store.project(db, project_id, lock=True)
     spec = store.revision(db, project_id, item_id, revision_id)
-    approved = sourcing.approve(db, project_id, spec, payload.edit_version, actor())
+    approved = sourcing.approve(db, project_id, spec, payload.edit_version, persona.actor)
     if (not spec["approved_at"] and spec["based_on"] is None and spec["requirements"]
             and os.getenv("OPENAI_API_KEY", "").strip()):
         queue_item_matching(db, project_id, store.item(db, project_id, item_id), approved,
@@ -278,6 +278,12 @@ def queue_matching(project_id: Id, item_id: Id, db: Db) -> dict:
 
 
 def queue_item_matching(db: Connection, project_id: int, entry: dict, spec: dict, *, run_key: str | None = None) -> dict:
+    active = db.execute("""
+        SELECT id, kind, status FROM project_runs WHERE project_id = %s AND kind = 'match_vendors'
+          AND input->>'revision_id' = %s AND status IN ('queued', 'running') ORDER BY id DESC LIMIT 1
+    """, (project_id, str(spec["id"]))).fetchone()
+    if active:
+        return active
     return sourcing.enqueue(db, project_id, "match_vendors", {
         "item_id": entry["id"], "item_name": entry["name"], "revision_id": spec["id"], "requirements": spec["requirements"],
         "reference": entry["reference"], "quantity": entry["quantity"], "attributes": entry["attributes"],

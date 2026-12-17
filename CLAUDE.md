@@ -1,0 +1,4 @@
+- After editing `agents/vendor_preferences.json`, restart the API and worker; with Compose, rebuild both images.
+- Evaluate vendor ranking models with `python -m backend.train_vendor_rankings`, or in Compose `docker compose exec backend python -m backend.train_vendor_rankings`.
+- Use `@tanstack/react-table` for application data tables, rendered with semantic HTML.
+- Keep `.google/` read-only; authorize the Google account on the host.

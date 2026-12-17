@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import ProjectActivity from "@/ProjectActivity"
+import ProjectApprovals from "@/ProjectApprovals"
 import ProjectOffers from "@/ProjectOffers"
 import ProjectSpecs from "@/ProjectSpecs"
 import {
@@ -27,13 +28,10 @@ function Overview({ data, refresh }: { data: Workspace; refresh: () => Promise<v
   const drafts = data.revisions.filter((entry) => !entry.approved_at)
   const rfqsWithWork = data.rfqs.filter((rfq) => !rfq.closed_at)
   const pending = data.runs.filter((run) => run.status === "queued" || run.status === "running" || run.status === "failed")
-  const hasHandoff = data.offers.some((offer) => offer.selected)
 
   return (
     <div className="space-y-5">
-      {hasHandoff && <Button size="sm" variant="outline" asChild>
-        <a href={projectRoot(project.id) + "/handoff"}>Download procurement pack</a>
-      </Button>}
+      <ProjectApprovals projectId={project.id} watch={data} />
       <section className={panelClass}>
         <h2 className="text-lg font-semibold">Needs attention</h2>
         {!drafts.length && !rfqsWithWork.length && !pending.length &&

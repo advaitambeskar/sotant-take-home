@@ -25,7 +25,7 @@ Authorize the Google account on the host using the setup below. The Compose back
 ## Track a procurement project
 
 1. Open a project to see its **Items** and upload one or more spec PDFs. The worker infers item names, references, quantities, attributes, and requirements. Review the proposed items in **PDF imports**, then open a saved item to see its **Specification**, **Vendor outreach**, **Quotes**, and **Activity**.
-2. Approving the first revision with requirements starts vendor selection. The agent selects up to five companies from the vendor rolodex and shows the supporting evidence in the item's **Activity**. Each selection gets an RFQ and draft. In **Vendor outreach**, each company has one row. Amber rows show work that needs your attention. Open a company to see its RFQ threads, add an RFQ from the table page, or use **Find vendors** to run selection again or use keyword matching without an OpenAI key.
+2. Approving the first revision with requirements starts vendor selection. The worker compares up to 60 distinct suppliers from the approved rolodex and automatically prepares RFQs for up to five evidenced matches. The drafts ask vendors to confirm any open mandatory requirements. **Vendor outreach** shows prepared drafts and exceptions. **Activity** holds supporting evidence. Use **Find vendors** to rerun matching or look for keyword results without an OpenAI key.
 3. Review each draft and select **Send via Gmail**. Gmail sends the PDFs pinned to the approved revisions. The worker checks linked threads about once a minute and sends one reminder in the same conversation after 72 hours without a reply. A newer exchange, a new applicable spec revision, or closing the RFQ stops the reminder.
 4. Open the RFQ to see the incoming messages, the agent’s summary and cited facts, and any draft clarification. The agent reads searchable text in available PDF attachments and flags attachments that need manual review.
 5. Create a spec revision when requirements change. **Preview RFQ impact** shows affected open RFQs, and approval queues follow-ups. Record or extract offers from an issued RFQ, then record or dismiss the extracted proposals in the vendor’s correspondence. Compare recorded offers in **Quotes**. After selecting a vendor, download the procurement pack from the project **Overview**.
@@ -41,6 +41,38 @@ When recording or reviewing a quote, enter **Terms for ranking** from the vendor
 The demo starts with equal weights from [agents/vendor_preferences.json](agents/vendor_preferences.json). To supply verified demo facts, use `vendor_facts` with company-name keys and `previous_relationship` and `evidence` fields. In `project_distances_km`, use project IDs as keys, then company names, each with `km` and `evidence` fields. Restart the API and worker after editing this file. With Docker Compose, rebuild both images to include the updated configuration.
 
 Finalizing a choice records the comparison and any qualifying preference signal in PostgreSQL. Weights stay at baseline until three independent decisions qualify. Change the policy version to start a fresh learning baseline while keeping earlier decisions in the procurement history.
+
+### Train and pilot vendor rankings
+
+The worker records the candidate funnel and its selection-time facts. Outreach training uses the first issued RFQ for each item, revision, and supplier. It checks for a usable recorded quote by the reply deadline, or within 14 days when a deadline is unavailable. Drafts and still-open observation windows are unlabeled. Quote training compares finalized choices with other eligible offers using the terms captured at finalization. Historical records that predate these snapshots keep their existing workflow behavior.
+
+Run `python -m backend.train_vendor_rankings` with `DATABASE_URL` set to evaluate both models. In Compose, use `docker compose exec backend python -m backend.train_vendor_rankings`. The command reports manually added suppliers by funnel stage, project-held-out agreement, and 30-day outreach pilot outcomes. Add `--publish` to register artifacts for shadow evaluation. Each model requires at least 20 training items and a later project holdout. A project pilot requires improved agreement over baseline on at least five evaluable holdout items.
+
+Use comma-separated project IDs in `VENDOR_OUTREACH_PILOT_PROJECTS` for the worker and `VENDOR_QUOTES_PILOT_PROJECTS` for the API. Empty lists use baseline ordering. Compare pilot and baseline cohorts for the same artifact before expanding outreach, using usable quotes per item, manual RFQs per item, and any drafted suppliers with a known mandatory conflict. Clear the corresponding list and relaunch the service with the updated environment to restore baseline ordering. Buyers send RFQs and finalize offers through the existing actions.
+
+## Build a vendor decision from correspondence
+
+Open an item's **Quotes** tab to see its **Decision package**. Each vendor has a summary for the current approved revision and a dated timeline with links to the RFQ, original messages, and quote PDFs. The timeline retains earlier revisions and superseded terms. For example, a vendor can confirm the spec on Monday and revise delivery from two weeks to four on Thursday. The confirmation and revised delivery appear together in the current view, and both delivery statements remain visible in the timeline.
+
+1. **Capture.** Gmail sync or a manually logged reply saves the message on the RFQ. The reply worker uses the issued item and revision to extract explicit spec confirmations, deviations, prices, delivery commitments, warranties, validity dates, conditions, and questions from the reply and searchable attachments. Each extracted statement carries a verified excerpt and message or PDF page reference. The existing clarification draft workflow gives the user a place to review proposed questions.
+2. **Update.** PostgreSQL keeps each reply's evidence with the run that analyzed it. The decision endpoint groups exchanges by item and vendor and derives the latest evidence by topic or requirement. Earlier replies stay in the timeline. Older free-text analyses retain their original citations in RFQs and, when attributable to one item, in its timeline.
+3. **Compare.** Reviewed quotes supply the ranking terms. The comparison checks the approved revision and mandatory requirements, then applies company preferences to comparable terms across eligible quotes. Later replies that change terms or need review can hold the recommendation until the quote is refreshed. The package shows outstanding vendors and clarification questions alongside the comparable offers.
+4. **Confirm.** When one eligible quote clearly leads the comparison, or only one eligible quote remains and there are no unresolved competing vendors, the package offers **Finalize [vendor]**. The selection endpoint checks the displayed package against current evidence and saves the decision with the evidence and ranking it used. The user can also choose an eligible offer with a written rationale. The finalization records the choice in the project.
+
+## Demo personas and internal approval
+
+Use **Acting as** in the header to switch between four demo personas. The choice is saved in the browser and sent with each API request in the `X-Sotant-Persona` header. The server checks it. This is a demo role switcher, not sign-in. Requests without the header act as the procurement officer.
+
+| Persona | Can do |
+| --- | --- |
+| Dom · Procurement officer | Everything in projects, RFQs, quotes and the vendor rolodex, including selecting vendors |
+| Terry · Legal counsel | Read everything, approve or return selections at the legal stage |
+| Sam · Finance controller | Read everything, set project budgets, approve or return selections at the finance stage |
+| Alex · Operations director | Read everything, give final sign-off on selections that need it |
+
+Selecting a vendor starts internal approval for that item. Legal and Finance approve in either order. The director signs off last when the spend is at or above `DIRECTOR_APPROVAL_THRESHOLD_GBP` (default 50,000), is in another currency, or can't be established from the reviewed price terms. Spend comes from the quote's **Terms for ranking**: the item total, or the unit price times a numeric item quantity. A return needs a note and sends the selection back to procurement, which records a new selection to restart the chain.
+
+**Approvals** lists the selections waiting on the current persona, and the project **Overview** shows the budget, committed spend and each selection's approval trail. The procurement pack downloads once every current selection is approved, and it includes the approval trail.
 
 ## Import vendors
 
@@ -91,7 +123,7 @@ Run the demo from FastAPI’s `/docs` using one Google account and Google’s fr
 3. Copy `.env.example` to `.env` if you haven’t already, and set the three Google values. Use an address you control for the test recipient.
 
    ```dotenv
-   GOOGLE_DEMO_EMAIL=advait.2501@gmail.com
+   GOOGLE_DEMO_EMAIL=ambeskaradvait@gmail.com
    GOOGLE_TEST_RECIPIENT=your-second-inbox@example.com
    GOOGLE_DRIVE_FILE_ID=your-drive-file-id
    ```
@@ -108,6 +140,23 @@ Open the [FastAPI docs](http://127.0.0.1:8010/docs) and expand **Google demo**.
 1. Execute `GET /api/google/drive/vendors`. Edit a vendor row in the workbook and execute it again to see the change.
 2. Execute `POST /api/google/gmail/send` with `{"subject": "Demo RFQ for a pump seal", "body": "Please quote one seal and include your lead time."}`. It sends to `GOOGLE_TEST_RECIPIENT` and returns a `thread_id`.
 3. Reply from the test inbox with a quote in the body. Execute `GET /api/google/gmail/threads/{thread_id}` with the saved ID to see both messages. The demo shows the plain-text body when available and the Gmail snippet for HTML-only messages.
+
+## Simulated vendor replies
+
+The project worker can reply as one demo vendor after Gmail confirms an RFQ, specification revision, or clarification sent from the app. It picks a quote, partial quote, clarification request, or decline and uses the configured OpenAI model to write the email. The reply appears in the original Gmail conversation and under **Correspondence** for reply review.
+
+1. For the one-account setup, add and verify `ambeskaradvait+alias@gmail.com` under **Gmail → Settings → Accounts and Import → Send mail as**. Set these values in `.env` alongside the buyer account and `OPENAI_API_KEY`. [Gmail Send mail as setup](https://support.google.com/mail/answer/22370)
+
+   ```dotenv
+   DEMO_VENDOR_MODE=alias
+   DEMO_VENDOR_EMAIL=ambeskaradvait+alias@gmail.com
+   ```
+
+2. Import a demo vendor contact with that exact email address and start a fresh RFQ. Send it from the app and verify that Gmail shows the alias as the sender in the original conversation. Check **Correspondence** for the vendor reply and its review.
+3. If Gmail cannot verify the alias or the reply fails the sender or threading check, set `DEMO_VENDOR_MODE=mailbox` and use a separate Gmail account's primary address as `DEMO_VENDOR_EMAIL`. While signed in to Google Cloud as that vendor account, create a Personal mode Desktop OAuth client, enable the Gmail API, and save the client JSON to `.google/vendor-client.json`. Personal mode clients authorize only the account that created them. [Google Personal mode setup](https://support.google.com/cloud/answer/15544987#quick-setup-for-personal-use)
+4. Run `uv run --locked python -m backend.google_auth --vendor` and sign in to the vendor account. The command saves `.google/vendor-token.json`. Import a demo contact with the separate address and repeat the check with a fresh RFQ.
+
+For Docker Compose, apply the schema and worker settings with `docker compose up -d --build backend project-worker`. For a host-run setup, start the API to apply the schema, then restart the worker to pick up `.env`. Set `DEMO_VENDOR_MODE=off` to pause simulated replies. When a reply fails or Gmail cannot confirm delivery, the worker logs the buyer delivery ID and the reason.
 
 ## Product notes
 

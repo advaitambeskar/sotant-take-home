@@ -77,6 +77,40 @@ def initialize(database_url: str) -> None:
             CREATE INDEX IF NOT EXISTS vendors_source_classification_idx
             ON vendors (source_file_id, classification_status, id)
         """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS suppliers (
+                id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                company_key TEXT NOT NULL UNIQUE
+            );
+            CREATE OR REPLACE FUNCTION supplier_company_key(company_name TEXT) RETURNS TEXT
+                LANGUAGE sql IMMUTABLE STRICT AS $$
+                SELECT encode(sha256(convert_to(lower(btrim(regexp_replace(company_name, '[[:space:]]+', ' ', 'g'))), 'UTF8')), 'hex')
+            $$;
+            ALTER TABLE vendors ADD COLUMN IF NOT EXISTS supplier_id BIGINT REFERENCES suppliers(id);
+            INSERT INTO suppliers (company_key)
+                SELECT DISTINCT supplier_company_key(company_name) FROM vendors WHERE supplier_id IS NULL
+                ON CONFLICT (company_key) DO NOTHING;
+            UPDATE vendors v SET supplier_id = s.id FROM suppliers s
+                WHERE v.supplier_id IS NULL AND s.company_key = supplier_company_key(v.company_name);
+            CREATE OR REPLACE FUNCTION assign_vendor_supplier() RETURNS trigger LANGUAGE plpgsql AS $$
+            DECLARE
+                normalized_name TEXT := supplier_company_key(NEW.company_name);
+            BEGIN
+                SELECT id INTO NEW.supplier_id FROM suppliers WHERE company_key = normalized_name;
+                IF NEW.supplier_id IS NULL THEN
+                    INSERT INTO suppliers (company_key) VALUES (normalized_name)
+                        ON CONFLICT (company_key) DO NOTHING;
+                    SELECT id INTO NEW.supplier_id FROM suppliers WHERE company_key = normalized_name;
+                END IF;
+                RETURN NEW;
+            END;
+            $$;
+            CREATE OR REPLACE TRIGGER vendor_supplier
+                BEFORE INSERT OR UPDATE OF company_name ON vendors
+                FOR EACH ROW EXECUTE FUNCTION assign_vendor_supplier();
+            ALTER TABLE vendors ALTER COLUMN supplier_id SET NOT NULL;
+            CREATE INDEX IF NOT EXISTS vendors_supplier_idx ON vendors (supplier_id);
+        """)
 
 
 def insert_contacts(
@@ -85,7 +119,7 @@ def insert_contacts(
     if not contacts:
         return 0
 
-    # A consistent key order prevents overlapping imports from acquiring conflicting locks in reverse.
+    # Register supplier names before inserting contacts so imports keep the existing email lock order.
     ordered = sorted(contacts, key=lambda contact: contact.email_key)
     values = (
         (
@@ -96,6 +130,11 @@ def insert_contacts(
         for contact in ordered
     )
     with connect(database_url) as connection, connection.cursor() as cursor:
+        cursor.execute("""
+            INSERT INTO suppliers (company_key)
+            SELECT DISTINCT supplier_company_key(name) FROM unnest(%s::text[]) AS names(name)
+            ORDER BY 1 ON CONFLICT (company_key) DO NOTHING
+        """, ([contact.company_name for contact in ordered],))
         cursor.executemany(
             """
             INSERT INTO vendors (

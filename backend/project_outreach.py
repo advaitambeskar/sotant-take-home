@@ -1,11 +1,13 @@
 import os
 from datetime import UTC, datetime, timedelta
+from email.utils import getaddresses
 from uuid import uuid4
 
 from fastapi import HTTPException
 from psycopg import Connection
 from psycopg.types.json import Jsonb
 
+from backend import project_demo_replies as demo_replies
 from backend import project_mail as mail
 from backend import project_sourcing as sourcing
 from backend import project_store as store
@@ -14,7 +16,7 @@ from backend.vendor_store import connect
 REMINDER_DELAY = timedelta(hours=72)
 
 
-def queue_reply(db: Connection, record: dict, message: dict) -> None:
+def queue_reply(db: Connection, record: dict, message: dict, *, buyer_sent_at: datetime | None = None) -> None:
     if record["closed_at"] or message["direction"] != "inbound":
         return
     if not record["outreach_item_id"] and not os.getenv("OPENAI_API_KEY", "").strip() and not db.execute("""
@@ -24,7 +26,7 @@ def queue_reply(db: Connection, record: dict, message: dict) -> None:
     issue = db.execute("""
         SELECT id FROM project_rfq_issues WHERE rfq_id = %s AND sent_at <= %s
         ORDER BY sent_at DESC, id DESC LIMIT 1
-    """, (record["id"], message["sent_at"])).fetchone()
+    """, (record["id"], buyer_sent_at or message["sent_at"])).fetchone()
     if not issue:
         return
     sourcing.enqueue(db, record["project_id"], "analyze_reply", {"message_id": message["id"], "issue_id": issue["id"]},
@@ -39,7 +41,16 @@ def queue_reply(db: Connection, record: dict, message: dict) -> None:
 
 def ingest(db: Connection, record: dict, account: str, thread_id: str, messages: list[dict]) -> dict:
     imported = 0
+    demo = demo_replies.match_incoming(db, record["id"], account, thread_id, messages)
     for row in sorted(messages, key=lambda message: message["sent_at"]):
+        demo_reply = demo.get(row.get("internet_message_id"))
+        if demo_reply:
+            senders = [address.casefold() for _, address in getaddresses([row["sender"]])]
+            if senders != [demo_reply["vendor_email"]]:
+                demo_reply = None
+            elif demo_reply["imported_id"] not in (None, row["provider_id"]):
+                continue
+        direction = "inbound" if demo_reply else row["direction"]
         message = db.execute("""
             INSERT INTO project_messages (rfq_id, provider_account, provider_id, direction, sender, subject,
                                           body, sent_at, attachments, internet_message_id)
@@ -49,11 +60,13 @@ def ingest(db: Connection, record: dict, account: str, thread_id: str, messages:
             WHERE project_messages.attachments IS DISTINCT FROM EXCLUDED.attachments
                OR project_messages.internet_message_id IS DISTINCT FROM EXCLUDED.internet_message_id
             RETURNING *
-        """, (record["id"], account, row["provider_id"], row["direction"], row["sender"], row["subject"],
+        """, (record["id"], account, row["provider_id"], direction, row["sender"], row["subject"],
               row["body"], row["sent_at"], Jsonb(row["attachments"]), row.get("internet_message_id"))).fetchone()
         if message:
             imported += 1
-            queue_reply(db, record, message)
+            if demo_reply:
+                demo_reply["imported_id"] = row["provider_id"]
+            queue_reply(db, record, message, buyer_sent_at=demo_reply["attempted_at"] if demo_reply else None)
     db.execute("""
         UPDATE project_rfqs SET gmail_account = %s, gmail_thread_id = %s, refreshed_at = now(), mail_error = NULL,
             next_mail_check = now() + interval '1 minute' WHERE id = %s
@@ -190,10 +203,18 @@ def delivery_payload(db: Connection, record: dict, delivery: dict) -> dict | Non
     return payload
 
 
-def confirm_delivery(database_url: str, delivery: dict, sent: dict) -> None:
+def confirm_delivery(
+    database_url: str, delivery: dict, sent: dict, *, demo_config: demo_replies.Config | None = None,
+) -> None:
     with connect(database_url) as db:
         project_id, rfq_id = delivery["project_id"], delivery["rfq_id"]
         store.project(db, project_id, lock=True)
+        confirmed = db.execute("""
+            UPDATE project_deliveries SET status = 'sent', error = NULL
+            WHERE id = %s AND status = 'sending' RETURNING id
+        """, (delivery["id"],)).fetchone()
+        if not confirmed:
+            return
         record = sourcing.rfq(db, project_id, rfq_id)
         message = db.execute("""
             INSERT INTO project_messages (rfq_id, provider_account, provider_id, direction, sender, subject, body,
@@ -211,16 +232,17 @@ def confirm_delivery(database_url: str, delivery: dict, sent: dict) -> None:
                                       sent_at=None, message_id=message["id"], draft_id=draft["id"])
             db.execute("UPDATE project_drafts SET status = 'sent', edit_version = edit_version + 1 WHERE id = %s",
                        (draft["id"],))
+            if demo_config:
+                demo_replies.enqueue(db, demo_config, record, delivery, sent, draft["kind"])
         db.execute("""
             UPDATE project_rfqs SET gmail_account = %s, gmail_thread_id = %s, next_mail_check = now()
             WHERE id = %s
         """, (delivery["account"], sent["thread_id"], rfq_id))
-        db.execute("UPDATE project_deliveries SET status = 'sent', error = NULL WHERE id = %s", (delivery["id"],))
         if not record["closed_at"]:
             sourcing.queue_followup(db, project_id, rfq_id)
 
 
-def process_delivery(database_url: str, account: str) -> bool:
+def process_delivery(database_url: str, account: str, *, demo_config: demo_replies.Config | None = None) -> bool:
     with connect(database_url) as db:
         candidate = db.execute("""
             SELECT d.id, d.rfq_id, r.project_id FROM project_deliveries d JOIN project_rfqs r ON r.id = d.rfq_id
@@ -268,7 +290,7 @@ def process_delivery(database_url: str, account: str) -> bool:
                        (status, error.detail, delivery["id"]))
     else:
         if sent:
-            confirm_delivery(database_url, delivery, sent)
+            confirm_delivery(database_url, delivery, sent, demo_config=demo_config)
         elif not payload:
             with connect(database_url) as db:
                 db.execute("""

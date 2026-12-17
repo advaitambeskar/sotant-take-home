@@ -1,3 +1,5 @@
+import { withPersona } from "@/persona"
+
 export type ProjectSummary = { id: number; name: string; created_at: string }
 export type Project = ProjectSummary & { description: string }
 type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue }
@@ -32,6 +34,19 @@ export type Revision = {
   approved_by: string | null
 }
 export type Vendor = { vendor_id: number; company_name: string; contact_name: string; contact_email: string }
+export type VendorSelectionEvidence = {
+  reason?: string | null
+  capability_fit?: "strong" | "plausible" | null
+  evidence: { label: string; text: string }[]
+  source_url?: string
+  source_sheet?: string
+  source_row?: number
+  preference_facts?: PreferenceFacts
+  preference_criteria?: PreferenceCriterion[]
+  open_requirements?: string[]
+  open_mandatory_requirements?: string[]
+  revision_number?: number | null
+}
 export type OutreachAction = { created_at: string } & (
   | { kind: "retry_send" | "review_follow_up" | "review_rfq"; draft_id: number }
   | { kind: "review_quote"; run_id: number; index: number }
@@ -55,6 +70,7 @@ export type Rfq = Omit<Vendor, "vendor_id"> & {
   last_activity_at?: string
   sending?: boolean
   next_action?: OutreachAction | null
+  selection_evidence?: VendorSelectionEvidence
 }
 export type IssuedItem = {
   item_id: number; item_name: string; revision_id: number; number: number; requirements: Requirement[]
@@ -127,11 +143,12 @@ type VendorPreferences = {
   minimum_decisions: number
 }
 type QuoteComparison = {
-  status: "eligible" | "awaiting_evidence" | "unmet" | "superseded" | "stale"
+  status: "eligible" | "awaiting_evidence" | "unmet" | "superseded" | "stale" | "reply_review"
   mandatory: Record<string, "met" | "unmet" | "awaiting_evidence">
   facts: PreferenceFacts
   criteria: PreferenceCriterion[]
   score: number | null
+  ranking_active?: boolean
 }
 export type Offer = {
   id: number
@@ -156,6 +173,52 @@ export type Offer = {
   selection_rationale: string | null
   comparison: QuoteComparison
 }
+type EvidenceSource = { rfq_id: number; message_id: number | null; at: string }
+export type EvidenceFact = {
+  topic: "specification" | "requirement" | "price" | "delivery" | "warranty" | "validity" | "commercial" | "clarification" | "other"
+  status: "confirmed" | "changed" | "exception" | "conditional" | "question" | "withdrawn" | "reported"
+  information: string
+  excerpt: string
+  attachment: string | null
+  page: number | null
+}
+type EvidenceEvent = EvidenceSource & {
+  issue_id: number | null
+  revision_number: number | null
+  kind: "issued" | "inbound" | "outbound"
+  subject: string
+  analysis_status: Run["status"] | null
+  manual_review: boolean
+  attachment_count: number
+  unread_attachments: string[]
+  questions: string[]
+  facts: EvidenceFact[]
+}
+export type DecisionCandidate = {
+  company_name: string
+  rfq_id: number
+  offer_id: number | null
+  quote_source: Pick<Offer, "rfq_id" | "message_id" | "document_version_id" | "document_page" | "excerpt"> | null
+  open: boolean
+  awaiting_reply: boolean
+  comparison: QuoteComparison | null
+  last_reply: (EvidenceSource & Pick<EvidenceEvent, "analysis_status" | "unread_attachments" | "manual_review">) | null
+  current: (EvidenceFact & EvidenceSource)[]
+  questions: string[]
+  history: EvidenceEvent[]
+  review_flags: (EvidenceSource & { reason: string })[]
+}
+export type DecisionPackage = {
+  item_id: number
+  revision_id: number | null
+  revision_number: number | null
+  reason: string
+  recommendation: { offer_id: number; company_name: string; basis: "ranked" | "only_eligible"; criteria: PreferenceCriterion[] } | null
+  unresolved: string[]
+  candidates: DecisionCandidate[]
+  token: string
+}
+export type DecisionResponse = { decision: DecisionPackage; offers: Offer[] }
 type ProposedItem = Pick<Item, "name" | "reference" | "quantity"> & {
   requirements: Requirement[]
   attributes?: Item["attributes"]
@@ -183,12 +246,7 @@ export type Run = {
   result: {
     items?: ProposedItem[]
     offers?: ProposedOffer[]
-    vendors?: (Vendor & {
-      reason?: string; rfq_id?: number; evidence: { label: string; text: string }[]
-      source_url?: string; source_sheet?: string; source_row?: number
-      preference_facts?: PreferenceFacts; preference_criteria?: PreferenceCriterion[]
-      capability_fit?: "strong" | "plausible"; open_requirements?: string[]
-    })[]
+    vendors?: (Vendor & VendorSelectionEvidence & { rfq_id?: number; rfq_contact_email?: string })[]
     vendor_preferences?: VendorPreferences
     document_version_id?: number | null
     message_id?: number
@@ -215,7 +273,7 @@ export type Workspace = {
 }
 
 export async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(url, options)
+  const response = await fetch(url, withPersona(options))
   const data = await response.json().catch(() => null)
   if (!response.ok) {
     const detail = data?.detail

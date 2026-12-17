@@ -1,3 +1,4 @@
+import { withPersona } from "@/persona"
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import VendorTable, { type Vendor } from "@/VendorTable"
 import { PageHeader } from "@/components/PageLayout"
@@ -20,7 +21,7 @@ type ImportResult = {
 async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
   let response: Response
   try {
-    response = await fetch(url, options)
+    response = await fetch(url, withPersona(options))
   } catch {
     throw new Error("Could not reach the API. Check that the backend is running.")
   }

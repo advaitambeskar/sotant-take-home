@@ -49,6 +49,9 @@ function RunCard({ data, itemId, run, refresh }: {
       {run.result?.vendors?.map((vendor) => (
         <section key={vendor.vendor_id} className="space-y-2 border-t border-border pt-3">
           <h4 className="font-medium">{vendor.company_name} · {vendor.contact_name}</h4>
+          {vendor.rfq_contact_email && vendor.rfq_contact_email !== vendor.contact_email && (
+            <p className="text-sm text-muted-foreground">Existing RFQ contact · {vendor.rfq_contact_email}</p>
+          )}
           {vendor.reason && <p className="text-sm">{vendor.reason}</p>}
           {vendor.preference_criteria && vendor.preference_criteria.length > 0 && (
             <p className="text-sm text-muted-foreground">Ranked within {vendor.capability_fit ?? "keyword"} matches using{" "}

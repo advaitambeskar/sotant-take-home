@@ -1,11 +1,13 @@
-import { FolderKanban, Layers2, UsersRound } from "lucide-react"
+import { ClipboardCheck, FolderKanban, Layers2, UsersRound } from "lucide-react"
 import type { ReactNode } from "react"
+import { switchPersona, usePersonas, type PersonaId } from "@/persona"
 
-export type AppSection = "projects" | "vendors"
+export type AppSection = "projects" | "vendors" | "approvals"
 
 const navigation = [
   { id: "projects", href: "/project", label: "Projects", icon: FolderKanban },
   { id: "vendors", href: "/vendors", label: "Vendors", icon: UsersRound },
+  { id: "approvals", href: "/approvals", label: "Approvals", icon: ClipboardCheck },
 ] as const
 
 export default function AppShell({ section, pathname, children }: {
@@ -13,6 +15,7 @@ export default function AppShell({ section, pathname, children }: {
   pathname: string
   children: ReactNode
 }) {
+  const { personas, current } = usePersonas()
   return (
     <>
       <a href="#main-content" onClick={(event) => {
@@ -41,7 +44,21 @@ export default function AppShell({ section, pathname, children }: {
               </a>
             ))}
           </nav>
+          {personas && <label className="ml-auto flex items-center gap-2 text-sm">
+            <span className="hidden text-muted-foreground md:inline">Acting as</span>
+            <select aria-label="Demo persona" value={current?.id ?? personas.default}
+              onChange={(event) => switchPersona(event.target.value as PersonaId)}
+              className="h-9 rounded-md border border-input bg-card px-2 text-sm focus-visible:outline-2 focus-visible:outline-ring">
+              {personas.items.map((entry) => <option key={entry.id} value={entry.id}>{entry.name} · {entry.role}</option>)}
+            </select>
+          </label>}
         </div>
+        {current && current.id !== "procurement" && <div className="border-t border-border bg-secondary/60">
+          <p className="page-container py-2 text-sm">
+            Demo persona: <strong>{current.name}, {current.role}</strong>. {current.description} Sourcing
+            records are read-only. <a href="/approvals" className="font-medium text-primary underline underline-offset-3">Open approvals</a>
+          </p>
+        </div>}
       </header>
       <main id="main-content" tabIndex={-1} className="page-container min-w-0 py-6 sm:py-9">
         {children}

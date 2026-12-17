@@ -24,6 +24,7 @@ from backend.google_auth import (
     GMAIL_USER_URL,
     GOOGLE_TIMEOUT,
     RECONNECT,
+    VENDOR_RECONNECT,
     GoogleSetupError,
     google_setting,
     load_credentials,
@@ -94,9 +95,12 @@ def google_response(
     headers: dict[str, str] | None = None,
     stream: bool = False,
     allow_redirects: bool = True,
+    vendor_mailbox: bool = False,
 ) -> Iterator[Response]:
+    reconnect = VENDOR_RECONNECT if vendor_mailbox else RECONNECT
     try:
-        with AuthorizedSession(load_credentials(), refresh_timeout=GOOGLE_TIMEOUT) as session:
+        credentials = load_credentials(vendor_mailbox=vendor_mailbox)
+        with AuthorizedSession(credentials, refresh_timeout=GOOGLE_TIMEOUT) as session:
             with session.request(
                 method,
                 url,
@@ -108,7 +112,7 @@ def google_response(
                 allow_redirects=allow_redirects,
             ) as response:
                 if response.status_code == 401:
-                    raise HTTPException(status_code=503, detail=RECONNECT)
+                    raise HTTPException(status_code=503, detail=reconnect)
                 if not 200 <= response.status_code < 300:
                     logger.warning("Google API %s request failed with HTTP %s", method, response.status_code)
                     status_code = response.status_code if response.status_code in (403, 404) else 502
@@ -118,7 +122,7 @@ def google_response(
         raise HTTPException(status_code=503, detail=str(error)) from error
     except RefreshError as error:
         if not error.retryable:
-            raise HTTPException(status_code=503, detail=RECONNECT) from error
+            raise HTTPException(status_code=503, detail=reconnect) from error
         raise HTTPException(status_code=502, detail=failure) from error
     except (RequestException, TransportError) as error:
         raise HTTPException(status_code=502, detail=failure) from error
@@ -131,8 +135,9 @@ def google_request(
     *,
     params: dict[str, str] | None = None,
     payload: dict[str, str] | None = None,
+    vendor_mailbox: bool = False,
 ) -> Response:
-    with google_response(method, url, failure, params=params, payload=payload) as response:
+    with google_response(method, url, failure, params=params, payload=payload, vendor_mailbox=vendor_mailbox) as response:
         return response
 
 

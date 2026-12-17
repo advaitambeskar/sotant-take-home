@@ -5,7 +5,7 @@ from typing import Annotated
 
 import psycopg
 from email_validator import EmailNotValidError, validate_email
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from openpyxl.cell.cell import ERROR_CODES
 from pydantic import BaseModel, ConfigDict, StringConstraints
 
@@ -20,6 +20,7 @@ from agents.vendor_import import (
     suggest_categories,
 )
 from backend import vendor_store
+from backend.personas import procurement_writes
 from backend.vendor_source import (
     MAX_DATA_ROWS,
     VendorSourceError,
@@ -31,7 +32,7 @@ from backend.vendor_source import (
 )
 from backend.vendor_store import ClassificationCounts, ExtraField, ImportContact, Vendor
 
-router = APIRouter(prefix="/api/vendors", tags=["Vendor rolodex"])
+router = APIRouter(prefix="/api/vendors", tags=["Vendor rolodex"], dependencies=[Depends(procurement_writes)])
 logger = logging.getLogger(__name__)
 MAX_ROW_ERRORS = 25
 MAX_CLASSIFICATION_GROUPS = 50

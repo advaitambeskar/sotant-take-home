@@ -3,22 +3,27 @@ from tempfile import SpooledTemporaryFile
 from typing import Annotated, Literal
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 from psycopg import Connection
 from psycopg.types.json import Jsonb
 from pydantic import Field, StringConstraints
 
-from agents.vendor_preferences import ComparisonTerms, Criterion
+from agents.vendor_preferences import ComparisonTerms, Criterion, Feature, company_key
+from backend import project_approvals as approvals
+from backend import project_evidence as evidence
 from backend import project_preferences as preferences
 from backend import project_sourcing as sourcing
 from backend import project_store as store
 from backend.projects import (
-    AcceptInput, Db, Description, Id, Input, RecordId, ShortText, actor, proposal, record_acceptance,
+    AcceptInput, Db, Description, Id, Input, RecordId, ShortText, proposal, record_acceptance,
 )
+from backend.personas import CurrentPersona, procurement_writes
 
-router = APIRouter(prefix="/api/projects/{project_id}", tags=["Project quotes"])
+router = APIRouter(
+    prefix="/api/projects/{project_id}", tags=["Project quotes"], dependencies=[Depends(procurement_writes)],
+)
 
 
 class Assessment(Input):
@@ -54,8 +59,31 @@ class AcceptOfferInput(AcceptInput):
 
 
 class SelectionInput(Input):
-    rationale: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4_000)]
+    rationale: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4_000)] | None = None
     deciding_criterion: Criterion | None = None
+    decision_token: Annotated[str, StringConstraints(pattern="^[0-9a-f]{64}$")] | None = None
+
+
+def prepare_decision(
+    db: Connection, project_id: int, item_id: int,
+) -> tuple[list[dict], preferences.CompanyPreferences, dict[int, dict[Criterion, Feature]], dict]:
+    revision = store.latest_revision(db, item_id)
+    offers = sourcing.offers(db, project_id, item_id)
+    chains = evidence.evidence_chains(db, project_id, item_id, revision, sourcing.rfq_summaries(db, project_id))
+    for offer in offers:
+        if revision and offer["revision_id"] == revision["id"]:
+            offer["review_flags"] = evidence.quote_review_flags(offer, chains[company_key(offer["company_name"])])
+    company = preferences.company_preferences(db, project_id)
+    features = preferences.compare_quotes(company, project_id, offers)
+    package = evidence.decision_package(item_id, revision, chains, offers, company.summary())
+    return offers, company, features, package
+
+
+@router.get("/items/{item_id}/decision-package")
+def get_decision_package(project_id: Id, item_id: Id, db: Db) -> dict:
+    store.item(db, project_id, item_id)
+    offers, _, _, package = prepare_decision(db, project_id, item_id)
+    return {"decision": package, "offers": offers}
 
 
 def issued_items(db: Connection, project_id: int, issue_id: int) -> list[dict]:
@@ -166,8 +194,10 @@ def dismiss_offer(project_id: Id, run_id: Id, payload: AcceptInput, db: Db) -> d
 
 
 @router.post("/offers/{offer_id}/select", status_code=201)
-def select_offer(project_id: Id, offer_id: Id, payload: SelectionInput, db: Db) -> dict:
+def select_offer(project_id: Id, offer_id: Id, payload: SelectionInput, db: Db, persona: CurrentPersona) -> dict:
     store.project(db, project_id, lock=True)
+    if bool(payload.rationale) == bool(payload.decision_token) or (payload.decision_token and payload.deciding_criterion):
+        raise HTTPException(status_code=422, detail="Submit either a manual rationale or a recommendation confirmation.")
     target = store.required(db.execute("""
         SELECT o.item_id FROM project_offers o JOIN project_items i ON i.id = o.item_id
         WHERE o.id = %s AND i.project_id = %s
@@ -177,15 +207,22 @@ def select_offer(project_id: Id, offer_id: Id, payload: SelectionInput, db: Db) 
         JOIN project_offers o ON o.id = selection.offer_id
         WHERE o.item_id = %s ORDER BY selection.id DESC LIMIT 1
     """, (target["item_id"],)).fetchone()
-    selected_by = actor()
-    if (previous and previous["offer_id"] == offer_id and previous["rationale"] == payload.rationale
-            and previous["selected_by"] == selected_by and previous["preference_decision"] is not None
-            and previous["preference_decision"]["deciding_criterion"] == payload.deciding_criterion):
+    selected_by = persona.actor
+    prior_snapshot = (previous or {}).get("preference_decision") or {}
+    returned = previous and db.execute(
+        "SELECT 1 FROM project_approvals WHERE selection_id = %s AND decision = 'returned'", (previous["id"],),
+    ).fetchone()
+    if (previous and not returned and previous["offer_id"] == offer_id and previous["selected_by"] == selected_by and (
+        (payload.decision_token and payload.decision_token == prior_snapshot.get("accepted_token"))
+        or (not payload.decision_token and previous["rationale"] == payload.rationale
+            and prior_snapshot.get("deciding_criterion") == payload.deciding_criterion and prior_snapshot)
+    )):
         return previous
 
-    offers = sourcing.offers(db, project_id, target["item_id"])
-    company = preferences.company_preferences(db)
-    features = preferences.compare_quotes(company, project_id, offers)
+    offers, company, features, package = prepare_decision(db, project_id, target["item_id"])
+    if payload.decision_token and (package["token"] != payload.decision_token
+                                   or (package["recommendation"] or {}).get("offer_id") != offer_id):
+        raise HTTPException(status_code=409, detail="The decision package changed. Review the updated evidence.")
     winner = next(offer for offer in offers if offer["id"] == offer_id)
     if offer_id not in features:
         messages = {
@@ -193,13 +230,21 @@ def select_offer(project_id: Id, offer_id: Id, payload: SelectionInput, db: Db) 
             "superseded": "This supplier has a newer recorded offer. Review that offer before finalizing.",
             "unmet": "This offer deviates from a mandatory requirement. Resolve the deviation before finalizing.",
             "awaiting_evidence": "Confirm every mandatory requirement with evidence before finalizing.",
+            "reply_review": "Review the newer replies and record the current quote before finalizing.",
         }
         raise HTTPException(status_code=409, detail=messages[winner["comparison"]["status"]])
-    snapshot = preferences.decision_snapshot(company, winner, offers, features, payload.deciding_criterion)
+    rationale = package["rationale"] if payload.decision_token else payload.rationale
+    criterion = None if payload.decision_token else payload.deciding_criterion
+    snapshot = preferences.decision_snapshot(company, winner, offers, features, criterion)
+    snapshot["accepted_token"] = payload.decision_token
+    snapshot["decision_package"] = jsonable_encoder({
+        key: value for key, value in package.items() if key not in ("token", "candidates")
+    } | {"candidates": [{key: value for key, value in candidate.items() if key != "history"}
+                       for candidate in package["candidates"]]})
     return db.execute("""
         INSERT INTO project_selections (offer_id, rationale, selected_by, preference_decision)
         VALUES (%s, %s, %s, %s) RETURNING *
-    """, (offer_id, payload.rationale, selected_by, Jsonb(snapshot))).fetchone()
+    """, (offer_id, rationale, selected_by, Jsonb(snapshot))).fetchone()
 
 
 @router.get("/handoff")
@@ -208,6 +253,7 @@ def download_handoff(project_id: Id, db: Db) -> StreamingResponse:
     selected = [entry for entry in sourcing.offers(db, project_id) if entry["selected"]]
     if not selected:
         raise HTTPException(status_code=409, detail="Record a vendor selection before downloading a procurement pack.")
+    approved = {entry["offer_id"]: entry for entry in approvals.require_approved(db, project_id)}
     lines = [f"# {details['name']}", "", details["description"], "", "## Vendor selections"]
     handoff = {"project": details, "selections": [], "conversations": {}}
     document_ids = set()
@@ -227,7 +273,9 @@ def download_handoff(project_id: Id, db: Db) -> StreamingResponse:
             terms_in_pack.append(f"Compared delivery {delivery}")
         if terms.warranty:
             terms_in_pack.append(f"Warranty {terms.warranty.months} months · {terms.warranty.coverage}")
-        handoff["selections"].append({"offer": offer, "decision": decision})
+        approval = approved[offer["id"]]
+        handoff["selections"].append({"offer": offer, "decision": decision, "approval": {
+            key: approval[key] for key in ("spend", "required_stages", "requirement_reason", "decisions")}})
         if offer["rfq_id"] not in handoff["conversations"]:
             record = sourcing.rfq(db, project_id, offer["rfq_id"])
             conversation = sourcing.rfq_detail(db, record)
@@ -240,6 +288,9 @@ def download_handoff(project_id: Id, db: Db) -> StreamingResponse:
             f"Offered price {offer['currency']} {offer['price']}".rstrip(), f"Lead time {offer['lead_time']}".rstrip(),
             *terms_in_pack,
             f"Selected by {decision['selected_by']} on {decision['selected_at'].isoformat()}", "", decision["rationale"],
+            "", "Internal approval: " + approval["requirement_reason"],
+            *(f"- {entry['stage'].title()} approved by {entry['decided_by']} on {entry['decided_at'].isoformat()}"
+              + (f": {entry['note']}" if entry["note"] else "") for entry in approval["decisions"]),
         ])
         if offer["document_version_id"]:
             document_ids.add(offer["document_version_id"])

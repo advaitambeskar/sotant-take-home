@@ -1,7 +1,7 @@
 from datetime import date
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, HTTPException, Path, Query
+from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from psycopg import Connection
 from psycopg.types.json import Jsonb
 from pydantic import AwareDatetime, Field, StringConstraints
@@ -11,9 +11,12 @@ from backend import project_outreach as outreach
 from backend import project_sourcing as sourcing
 from backend import project_store as store
 from backend.project_documents import MAX_PDF_BYTES, save_pdf
+from backend.personas import procurement_writes
 from backend.projects import Db, EditVersion, Id, Input, RecordId, ShortText, Title
 
-router = APIRouter(prefix="/api/projects/{project_id}", tags=["Project RFQs"])
+router = APIRouter(
+    prefix="/api/projects/{project_id}", tags=["Project RFQs"], dependencies=[Depends(procurement_writes)],
+)
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60_000)]
 
 
@@ -89,6 +92,9 @@ def update_rfq(project_id: Id, rfq_id: Id, payload: RfqStatus, db: Db) -> dict:
         WHERE id = %s RETURNING *
     """, (payload.closed, rfq_id)).fetchone()
     if payload.closed:
+        db.execute("""
+            UPDATE project_demo_replies SET status = 'cancelled' WHERE rfq_id = %s AND status = 'queued'
+        """, (rfq_id,))
         db.execute("""
             UPDATE project_drafts SET status = 'superseded', edit_version = edit_version + 1
             WHERE rfq_id = %s AND status = 'ready'

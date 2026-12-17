@@ -143,11 +143,12 @@ CREATE TABLE IF NOT EXISTS project_rfq_issue_items (
 );
 ALTER TABLE project_runs DROP CONSTRAINT IF EXISTS project_runs_kind_check;
 ALTER TABLE project_runs ADD CONSTRAINT project_runs_kind_check
-    CHECK (kind IN ('follow_up', 'rfq_draft', 'extract_specs', 'match_vendors', 'extract_quote', 'analyze_reply'));
+    CHECK (kind IN ('follow_up', 'rfq_draft', 'extract_specs', 'match_vendors', 'extract_quote', 'analyze_reply',
+                    'negotiate', 'vendor_reply', 'draft_contract', 'regret'));
 ALTER TABLE project_runs ADD COLUMN IF NOT EXISTS dismissed_offers JSONB NOT NULL DEFAULT '{}';
 ALTER TABLE project_drafts DROP CONSTRAINT IF EXISTS project_drafts_kind_check;
 ALTER TABLE project_drafts ADD CONSTRAINT project_drafts_kind_check
-    CHECK (kind IN ('follow_up', 'rfq_draft', 'reply_follow_up'));
+    CHECK (kind IN ('follow_up', 'rfq_draft', 'reply_follow_up', 'negotiation', 'regret'));
 ALTER TABLE project_drafts ADD COLUMN IF NOT EXISTS supplemental_document_version_ids JSONB NOT NULL DEFAULT '[]';
 CREATE TABLE IF NOT EXISTS project_deliveries (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -238,16 +239,177 @@ CREATE INDEX IF NOT EXISTS project_offers_item_idx ON project_offers(item_id);
 CREATE INDEX IF NOT EXISTS project_selections_offer_idx ON project_selections(offer_id);
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS budget_amount NUMERIC(18, 2) CHECK (budget_amount >= 0);
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS budget_currency TEXT NOT NULL DEFAULT 'GBP';
-CREATE TABLE IF NOT EXISTS project_approvals (
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS default_need_by DATE;
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS default_min_warranty_months INTEGER CHECK (default_min_warranty_months >= 0);
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS target_discount_pct NUMERIC(5, 2) NOT NULL DEFAULT 10
+    CHECK (target_discount_pct >= 0 AND target_discount_pct < 100);
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS max_negotiation_rounds INTEGER NOT NULL DEFAULT 4
+    CHECK (max_negotiation_rounds BETWEEN 1 AND 10);
+ALTER TABLE project_items ADD COLUMN IF NOT EXISTS target_unit_price NUMERIC(18, 2) CHECK (target_unit_price >= 0);
+ALTER TABLE project_items ADD COLUMN IF NOT EXISTS walk_away_unit_price NUMERIC(18, 2) CHECK (walk_away_unit_price >= 0);
+ALTER TABLE project_items ADD COLUMN IF NOT EXISTS target_currency TEXT NOT NULL DEFAULT 'GBP';
+ALTER TABLE project_items ADD COLUMN IF NOT EXISTS need_by DATE;
+ALTER TABLE project_items ADD COLUMN IF NOT EXISTS min_warranty_months INTEGER CHECK (min_warranty_months >= 0);
+ALTER TABLE project_items ADD COLUMN IF NOT EXISTS targets_source JSONB NOT NULL DEFAULT '{}';
+ALTER TABLE project_items ADD COLUMN IF NOT EXISTS targets_evidence JSONB NOT NULL DEFAULT '[]';
+CREATE TABLE IF NOT EXISTS match_rankings (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    selection_id BIGINT NOT NULL REFERENCES project_selections(id),
-    stage TEXT NOT NULL CHECK (stage IN ('legal', 'finance', 'director')),
-    decision TEXT NOT NULL CHECK (decision IN ('approved', 'returned')),
-    note TEXT NOT NULL DEFAULT '',
-    decided_by TEXT NOT NULL,
-    decided_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (selection_id, stage)
+    run_id BIGINT NOT NULL REFERENCES project_runs(id),
+    item_id BIGINT NOT NULL REFERENCES project_items(id),
+    revision_id BIGINT NOT NULL REFERENCES item_spec_revisions(id),
+    vendor_id BIGINT NOT NULL REFERENCES vendors(id),
+    supplier_id BIGINT NOT NULL REFERENCES suppliers(id),
+    rank INTEGER,
+    status TEXT NOT NULL CHECK (status IN ('shortlisted', 'eligible', 'disqualified')),
+    manual BOOLEAN NOT NULL DEFAULT false,
+    score NUMERIC(6,2),
+    score_breakdown JSONB NOT NULL DEFAULT '{}',
+    disqualify_reasons JSONB NOT NULL DEFAULT '[]',
+    meets_count INTEGER NOT NULL DEFAULT 0,
+    open_mandatory_count INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (run_id, supplier_id),
+    CHECK ((status = 'disqualified') = (rank IS NULL))
 );
+CREATE INDEX IF NOT EXISTS match_rankings_item_idx ON match_rankings (item_id, run_id DESC);
+CREATE TABLE IF NOT EXISTS negotiations (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    project_id BIGINT NOT NULL REFERENCES projects(id),
+    rfq_id BIGINT NOT NULL REFERENCES project_rfqs(id),
+    item_id BIGINT NOT NULL REFERENCES project_items(id),
+    revision_id BIGINT NOT NULL REFERENCES item_spec_revisions(id),
+    status TEXT NOT NULL DEFAULT 'awaiting_vendor' CHECK (status IN (
+        'awaiting_vendor', 'awaiting_officer', 'agreed', 'walked_away', 'disqualified', 'vendor_declined')),
+    round INTEGER NOT NULL DEFAULT 0,
+    limits JSONB NOT NULL,
+    vendor_terms JSONB NOT NULL DEFAULT '{}',
+    requirement_status JSONB NOT NULL DEFAULT '{}',
+    proposed_terms JSONB,
+    agreed_terms JSONB,
+    agreed_offer_id BIGINT REFERENCES project_offers(id),
+    paused BOOLEAN NOT NULL DEFAULT false,
+    escalation_reason TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (rfq_id, item_id)
+);
+CREATE TABLE IF NOT EXISTS negotiation_turns (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    negotiation_id BIGINT NOT NULL REFERENCES negotiations(id),
+    run_id BIGINT UNIQUE REFERENCES project_runs(id),
+    inbound_message_id BIGINT REFERENCES project_messages(id),
+    round INTEGER NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('ask', 'counter', 'accept', 'escalate', 'walk_away', 'close')),
+    outcome TEXT NOT NULL,
+    proposed_terms JSONB,
+    vendor_terms JSONB NOT NULL DEFAULT '{}',
+    questions JSONB NOT NULL DEFAULT '[]',
+    rationale TEXT NOT NULL,
+    guardrail_results JSONB NOT NULL DEFAULT '[]',
+    draft_id BIGINT UNIQUE REFERENCES project_drafts(id),
+    cited_fact_ids JSONB NOT NULL DEFAULT '[]',
+    auto_sent BOOLEAN NOT NULL DEFAULT false,
+    sent_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS vendor_sim_profiles (
+    rfq_id BIGINT PRIMARY KEY REFERENCES project_rfqs(id),
+    scenario TEXT NOT NULL CHECK (scenario IN ('cooperative', 'firm_on_price', 'slow_delivery', 'spec_gap', 'decline')),
+    currency TEXT NOT NULL,
+    list_unit_price NUMERIC(18,2) NOT NULL,
+    floor_unit_price NUMERIC(18,2) NOT NULL,
+    lead_time_days INTEGER NOT NULL,
+    best_lead_time_days INTEGER NOT NULL,
+    warranty_months INTEGER NOT NULL,
+    max_warranty_months INTEGER NOT NULL,
+    fails_requirement_id TEXT,
+    concession_step NUMERIC(4,3) NOT NULL,
+    rounds_to_final INTEGER NOT NULL,
+    seed BIGINT NOT NULL,
+    state JSONB NOT NULL DEFAULT '{}',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS negotiate_real_vendors BOOLEAN NOT NULL DEFAULT false;
+-- Retain the old decisions as history on upgrades. They never approve a contract.
+ALTER TABLE IF EXISTS project_approvals RENAME TO legacy_selection_approvals;
+CREATE TABLE IF NOT EXISTS contracts (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    project_id BIGINT NOT NULL REFERENCES projects(id),
+    item_id BIGINT NOT NULL REFERENCES project_items(id),
+    selection_id BIGINT UNIQUE NOT NULL REFERENCES project_selections(id),
+    status TEXT NOT NULL DEFAULT 'requested' CHECK (status IN (
+        'requested', 'drafting', 'draft_ready', 'in_review', 'returned', 'approved', 'sent', 'signed', 'cancelled')),
+    terms JSONB NOT NULL,
+    version INTEGER NOT NULL DEFAULT 0,
+    body_markdown TEXT,
+    flags JSONB NOT NULL DEFAULT '[]',
+    document_version_id BIGINT REFERENCES project_document_versions(id),
+    requested_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    drafted_by TEXT,
+    draft_run_id BIGINT REFERENCES project_runs(id),
+    sent_at TIMESTAMPTZ,
+    signed_at TIMESTAMPTZ,
+    signed_by_name TEXT,
+    signature_message_id BIGINT REFERENCES project_messages(id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS active_contract_per_item ON contracts(item_id) WHERE status <> 'cancelled';
+CREATE TABLE IF NOT EXISTS contract_versions (
+    contract_id BIGINT NOT NULL REFERENCES contracts(id),
+    version INTEGER NOT NULL,
+    body_markdown TEXT NOT NULL,
+    document_version_id BIGINT NOT NULL REFERENCES project_document_versions(id),
+    created_by TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (contract_id, version)
+);
+ALTER TABLE contract_versions ADD COLUMN IF NOT EXISTS director_threshold NUMERIC;
+ALTER TABLE contracts ADD COLUMN IF NOT EXISTS return_to TEXT CHECK (return_to IN ('legal', 'procurement'));
+ALTER TABLE contracts ADD COLUMN IF NOT EXISTS vendor_question_id BIGINT REFERENCES project_messages(id);
+ALTER TABLE project_items ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ;
+ALTER TABLE project_deliveries ADD COLUMN IF NOT EXISTS contract_id BIGINT REFERENCES contracts(id);
+ALTER TABLE project_deliveries ADD COLUMN IF NOT EXISTS contract_version INTEGER;
+ALTER TABLE project_deliveries ADD COLUMN IF NOT EXISTS queued_by TEXT;
+ALTER TABLE project_deliveries DROP CONSTRAINT IF EXISTS project_deliveries_check;
+ALTER TABLE project_deliveries DROP CONSTRAINT IF EXISTS project_deliveries_source_check;
+ALTER TABLE project_deliveries ADD CONSTRAINT project_deliveries_source_check
+    CHECK (num_nonnulls(draft_id, reminder_issue_id, contract_id) = 1
+           AND (contract_id IS NULL) = (contract_version IS NULL));
+CREATE UNIQUE INDEX IF NOT EXISTS contract_delivery_version_idx ON project_deliveries(contract_id, contract_version);
+CREATE TABLE IF NOT EXISTS contract_reviews (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    contract_id BIGINT NOT NULL,
+    version INTEGER NOT NULL,
+    stage TEXT NOT NULL CHECK (stage IN ('finance', 'director')),
+    decision TEXT NOT NULL CHECK (decision IN ('approved', 'returned')),
+    return_to TEXT CHECK (return_to IN ('legal', 'procurement')),
+    note TEXT NOT NULL,
+    decided_by TEXT NOT NULL,
+    decided_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    FOREIGN KEY (contract_id, version) REFERENCES contract_versions(contract_id, version),
+    UNIQUE (contract_id, version, stage),
+    CHECK ((decision = 'returned') = (return_to IS NOT NULL))
+);
+CREATE TABLE IF NOT EXISTS contract_events (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    contract_id BIGINT NOT NULL REFERENCES contracts(id),
+    version INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE IF NOT EXISTS notifications (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    persona TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    project_id BIGINT NOT NULL REFERENCES projects(id),
+    item_id BIGINT NOT NULL REFERENCES project_items(id),
+    subject_type TEXT NOT NULL,
+    subject_id BIGINT NOT NULL,
+    title TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    read_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS notifications_persona_idx ON notifications(persona, id DESC);
 """
 
 
@@ -286,6 +448,13 @@ def item(db: psycopg.Connection, project_id: int, item_id: int) -> dict:
     return required(db.execute(
         "SELECT * FROM project_items WHERE id = %s AND project_id = %s", (item_id, project_id)
     ).fetchone(), "Item")
+
+
+def open_item(db: psycopg.Connection, project_id: int, item_id: int) -> dict:
+    record = item(db, project_id, item_id)
+    if record["closed_at"]:
+        raise HTTPException(status_code=409, detail="This item is closed because its contract was signed.")
+    return record
 
 
 def document_version(db: psycopg.Connection, project_id: int, version_id: int, *, content: bool = False) -> dict:
@@ -426,24 +595,32 @@ def workspace(
             CROSS JOIN scope
             WHERE i.project_id = %s AND (scope.item_id IS NULL OR i.id = scope.item_id)
             UNION ALL
-            SELECT 'selection', v.company_name || ' selected for ' || i.name, sel.selected_at, i.id, r.id
+            SELECT 'selection', v.company_name || ' selected for ' || i.name || ' · ' || sel.selected_by, sel.selected_at, i.id, r.id
             FROM project_selections sel JOIN project_offers o ON o.id = sel.offer_id
             JOIN project_items i ON i.id = o.item_id JOIN project_rfq_issues issue ON issue.id = o.issue_id
             JOIN project_rfqs r ON r.id = issue.rfq_id JOIN vendors v ON v.id = r.vendor_id
             CROSS JOIN scope
             WHERE i.project_id = %s AND (scope.item_id IS NULL OR i.id = scope.item_id)
             UNION ALL
-            SELECT 'approval', initcap(a.stage) || CASE WHEN a.decision = 'approved' THEN ' approved ' ELSE ' returned ' END
-                || v.company_name || ' for ' || i.name || ' · ' || a.decided_by, a.decided_at, i.id, r.id
-            FROM project_approvals a JOIN project_selections sel ON sel.id = a.selection_id
-            JOIN project_offers o ON o.id = sel.offer_id
-            JOIN project_items i ON i.id = o.item_id JOIN project_rfq_issues issue ON issue.id = o.issue_id
-            JOIN project_rfqs r ON r.id = issue.rfq_id JOIN vendors v ON v.id = r.vendor_id
-            CROSS JOIN scope
-            WHERE i.project_id = %s AND (scope.item_id IS NULL OR i.id = scope.item_id)
+            SELECT 'contract', (c.terms->>'vendor') || ' · Contract ' || replace(e.status, '_', ' ')
+                   || CASE WHEN e.version > 0 THEN ' v' || e.version ELSE '' END || ' · ' || e.actor,
+                   e.created_at, c.item_id, NULL
+            FROM contract_events e JOIN contracts c ON c.id = e.contract_id CROSS JOIN scope
+            WHERE c.project_id = %s AND (scope.item_id IS NULL OR c.item_id = scope.item_id)
+            UNION ALL
+            SELECT 'review', initcap(cr.stage) || ' ' || cr.decision || ' contract v' || cr.version || ' · ' || cr.decided_by,
+                   cr.decided_at, c.item_id, NULL
+            FROM contract_reviews cr JOIN contracts c ON c.id = cr.contract_id CROSS JOIN scope
+            WHERE c.project_id = %s AND (scope.item_id IS NULL OR c.item_id = scope.item_id)
+            UNION ALL
+            SELECT 'negotiation', v.company_name || ' · ' || replace(t.action, '_', ' ') || ' · Negotiation agent',
+                   t.created_at, n.item_id, n.rfq_id
+            FROM negotiation_turns t JOIN negotiations n ON n.id = t.negotiation_id
+            JOIN project_rfqs r ON r.id = n.rfq_id JOIN vendors v ON v.id = r.vendor_id CROSS JOIN scope
+            WHERE n.project_id = %s AND (scope.item_id IS NULL OR n.item_id = scope.item_id)
         )
         SELECT * FROM events ORDER BY at DESC, label LIMIT 50
-    """, (item_id, item_rfq_ids, project_id, project_id, project_id, project_id, project_id, project_id)).fetchall()
+    """, (item_id, item_rfq_ids, *([project_id] * 8))).fetchall()
     return {
         "project": details, "items": items, "revisions": specs, "documents": documents,
         "runs": runs[:50], "next_run_cursor": runs[49]["id"] if len(runs) > 50 else None, "activity": activity,

@@ -7,10 +7,13 @@ from fastapi import HTTPException
 from psycopg import Connection
 from psycopg.types.json import Jsonb
 
+from backend import contract_signature as signature
 from backend import project_demo_replies as demo_replies
 from backend import project_mail as mail
+from backend import project_negotiations as negotiations
 from backend import project_sourcing as sourcing
 from backend import project_store as store
+from backend import vendor_simulator as simulator
 from backend.vendor_store import connect
 
 REMINDER_DELAY = timedelta(hours=72)
@@ -66,7 +69,10 @@ def ingest(db: Connection, record: dict, account: str, thread_id: str, messages:
             imported += 1
             if demo_reply:
                 demo_reply["imported_id"] = row["provider_id"]
-            queue_reply(db, record, message, buyer_sent_at=demo_reply["attempted_at"] if demo_reply else None)
+            if demo_reply and demo_reply["contract_id"]:
+                signature.queue_reply(db, record, message, demo_reply["delivery_id"])
+            else:
+                queue_reply(db, record, message, buyer_sent_at=demo_reply["attempted_at"] if demo_reply else None)
     db.execute("""
         UPDATE project_rfqs SET gmail_account = %s, gmail_thread_id = %s, refreshed_at = now(), mail_error = NULL,
             next_mail_check = now() + interval '1 minute' WHERE id = %s
@@ -78,21 +84,24 @@ def queue_delivery(
     db: Connection, record: dict, *, account: str, subject: str, body: str, items: list[dict],
     draft_id: int | None = None, reminder_issue_id: int | None = None,
     attachment_version_ids: list[int] | None = None,
+    contract_id: int | None = None, contract_version: int | None = None, queued_by: str | None = None,
 ) -> dict:
-    return db.execute("""
+    conflict = "(contract_id, contract_version)" if contract_id else "(draft_id)"
+    return db.execute(f"""
         INSERT INTO project_deliveries
             (rfq_id, draft_id, reminder_issue_id, account, recipient, internet_message_id, subject, body, items,
-             attachment_version_ids)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-        ON CONFLICT (draft_id) DO UPDATE SET status = 'queued', next_check = now(), error = NULL,
+             attachment_version_ids, contract_id, contract_version, queued_by)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT {conflict} DO UPDATE SET status = 'queued', next_check = now(), error = NULL,
             subject = EXCLUDED.subject, body = EXCLUDED.body, items = EXCLUDED.items,
-            attachment_version_ids = EXCLUDED.attachment_version_ids,
+            attachment_version_ids = EXCLUDED.attachment_version_ids, queued_by = EXCLUDED.queued_by,
             account = EXCLUDED.account, recipient = EXCLUDED.recipient, attempted_at = NULL
-        WHERE project_deliveries.status = 'failed'
+        WHERE project_deliveries.status IN ('failed', 'cancelled')
         RETURNING id, status
     """, (record["id"], draft_id, reminder_issue_id, account, record["contact_email"],
           f"<{uuid4().hex}@sotant.local>", subject, body, Jsonb(items),
-          Jsonb(attachment_version_ids) if attachment_version_ids is not None else None)).fetchone()
+          Jsonb(attachment_version_ids) if attachment_version_ids is not None else None,
+          contract_id, contract_version, queued_by)).fetchone()
 
 
 def draft_attachments(db: Connection, project_id: int, specs: list[dict], supplemental_ids: list[int]) -> tuple[list[int], list[int]]:
@@ -119,6 +128,9 @@ def reminder_source(db: Connection, record: dict) -> dict | None:
         JOIN project_drafts draft ON draft.id = issue.draft_id AND draft.kind = 'rfq_draft'
         JOIN project_deliveries delivery ON delivery.draft_id = draft.id AND delivery.status = 'sent'
         WHERE issue.rfq_id = %s AND NOT EXISTS (
+            SELECT FROM project_rfq_issue_items ii JOIN contracts c ON c.item_id = ii.item_id
+            WHERE ii.issue_id = issue.id AND c.status <> 'cancelled'
+        ) AND NOT EXISTS (
             SELECT 1 FROM project_rfq_issues other WHERE other.rfq_id = issue.rfq_id AND other.id <> issue.id
         ) AND NOT EXISTS (
             SELECT 1 FROM project_messages m WHERE m.rfq_id = issue.rfq_id
@@ -145,9 +157,11 @@ def poll_thread(database_url: str, account: str) -> bool:
     with connect(database_url) as db:
         target = db.execute("""
             WITH candidate AS (
-                SELECT id FROM project_rfqs WHERE closed_at IS NULL AND gmail_account = %s AND gmail_thread_id IS NOT NULL
+                SELECT r.id FROM project_rfqs r JOIN vendors v ON v.id = r.vendor_id
+                WHERE r.closed_at IS NULL AND r.gmail_account = %s AND r.gmail_thread_id IS NOT NULL
+                AND right(lower(trim(v.contact_email)), 8) <> '.invalid'
                 AND (next_mail_check IS NULL OR next_mail_check <= now())
-                ORDER BY next_mail_check NULLS FIRST, id LIMIT 1 FOR UPDATE SKIP LOCKED
+                ORDER BY next_mail_check NULLS FIRST, r.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED
             ) UPDATE project_rfqs r SET next_mail_check = now() + interval '1 minute'
             FROM candidate WHERE r.id = candidate.id RETURNING r.id, r.project_id
         """, (account,)).fetchone()
@@ -183,6 +197,9 @@ def delivery_payload(db: Connection, record: dict, delivery: dict) -> dict | Non
     draft = sourcing.draft(db, record["project_id"], delivery["draft_id"]) if delivery["draft_id"] else None
     if draft:
         if draft["status"] != "ready" or not sourcing.draft_is_current(db, draft):
+            return None
+    elif delivery["contract_id"]:
+        if not parent or not signature.delivery_is_current(db, delivery):
             return None
     else:
         source = reminder_source(db, record)
@@ -224,16 +241,26 @@ def confirm_delivery(
             DO UPDATE SET internet_message_id = EXCLUDED.internet_message_id RETURNING *
         """, (rfq_id, delivery["account"], sent["provider_id"], delivery["account"], delivery["subject"],
               delivery["body"], delivery["attempted_at"], delivery["internet_message_id"])).fetchone()
+        draft = None
         if delivery["draft_id"]:
             draft = sourcing.draft(db, project_id, delivery["draft_id"])
-            if draft["kind"] != "reply_follow_up" and draft["status"] != "sent":
+            if draft["kind"] in ("rfq_draft", "follow_up") and draft["status"] != "sent":
                 # A confirmed send belongs in history even if an RFQ was closed while Gmail was processing it.
                 sourcing.record_issue(db, {**record, "closed_at": None}, [item["revision_id"] for item in delivery["items"]],
                                       sent_at=None, message_id=message["id"], draft_id=draft["id"])
             db.execute("UPDATE project_drafts SET status = 'sent', edit_version = edit_version + 1 WHERE id = %s",
                        (draft["id"],))
-            if demo_config:
+            if draft["kind"] == "rfq_draft":
+                negotiations.open_for_delivery(db, record, delivery["items"])
+            if demo_config and draft["kind"] != "regret" and (draft["kind"] != "negotiation" or negotiations.expects_reply(db, draft)):
                 demo_replies.enqueue(db, demo_config, record, delivery, sent, draft["kind"])
+        if delivery["contract_id"]:
+            local = simulator.is_local(record)
+            signature.confirm_delivery(db, record, delivery, message, local=local)
+            if demo_config and not local:
+                demo_replies.enqueue(db, demo_config, record, delivery, sent, "contract_signature")
+        else:
+            negotiations.queue_simulated_reply(db, record, delivery, draft)
         db.execute("""
             UPDATE project_rfqs SET gmail_account = %s, gmail_thread_id = %s, next_mail_check = now()
             WHERE id = %s
@@ -242,11 +269,50 @@ def confirm_delivery(
             sourcing.queue_followup(db, project_id, rfq_id)
 
 
+def recover_local_replies(database_url: str) -> int:
+    """Move undeliverable RFQs previously sent through Gmail to the local simulator."""
+    recovered = 0
+    with connect(database_url) as db:
+        candidates = db.execute("""
+            SELECT r.id, r.project_id FROM project_rfqs r JOIN vendors v ON v.id = r.vendor_id
+            WHERE r.closed_at IS NULL AND r.gmail_thread_id IS NOT NULL
+              AND right(lower(trim(v.contact_email)), 8) = '.invalid'
+              AND NOT EXISTS (SELECT 1 FROM project_messages WHERE rfq_id = r.id AND direction = 'inbound')
+              AND NOT EXISTS (SELECT 1 FROM project_runs WHERE rfq_id = r.id AND kind = 'vendor_reply')
+            ORDER BY r.project_id, r.id
+        """).fetchall()
+        for target in candidates:
+            store.project(db, target["project_id"], lock=True)
+            record = sourcing.rfq(db, target["project_id"], target["id"])
+            if record["closed_at"] or not simulator.is_local(record) or not record["gmail_thread_id"]:
+                continue
+            delivery = db.execute("""
+                SELECT d.* FROM project_deliveries d JOIN project_drafts draft ON draft.id = d.draft_id
+                WHERE d.rfq_id = %s AND d.status = 'sent' AND draft.kind = 'rfq_draft'
+                  AND lower(d.recipient) = lower(%s)
+                  AND NOT EXISTS (SELECT 1 FROM project_messages WHERE rfq_id = d.rfq_id AND direction = 'inbound')
+                ORDER BY d.id DESC LIMIT 1
+            """, (record["id"], record["contact_email"])).fetchone()
+            if not delivery:
+                continue
+            negotiations.open_for_delivery(db, record, delivery["items"])
+            draft = sourcing.draft(db, record["project_id"], delivery["draft_id"])
+            negotiations.queue_simulated_reply(db, record, delivery, draft)
+            db.execute("""
+                UPDATE project_rfqs SET gmail_thread_id = NULL, next_mail_check = NULL, mail_error = NULL
+                WHERE id = %s
+            """, (record["id"],))
+            recovered += 1
+    return recovered
+
+
 def process_delivery(database_url: str, account: str, *, demo_config: demo_replies.Config | None = None) -> bool:
     with connect(database_url) as db:
         candidate = db.execute("""
-            SELECT d.id, d.rfq_id, r.project_id FROM project_deliveries d JOIN project_rfqs r ON r.id = d.rfq_id
-            WHERE d.account = %s AND d.status IN ('queued', 'sending') AND d.next_check <= now()
+            SELECT d.id, d.rfq_id, r.project_id FROM project_deliveries d
+            JOIN project_rfqs r ON r.id = d.rfq_id JOIN vendors v ON v.id = r.vendor_id
+            WHERE ((d.account = %s AND d.account <> '') OR d.account = '' OR right(lower(trim(v.contact_email)), 8) = '.invalid')
+              AND d.status IN ('queued', 'sending') AND d.next_check <= now()
             ORDER BY d.next_check, d.id LIMIT 1
         """, (account,)).fetchone()
         if not candidate:
@@ -259,8 +325,24 @@ def process_delivery(database_url: str, account: str, *, demo_config: demo_repli
             return False
         delivery["project_id"] = candidate["project_id"]
         payload = None
-        if delivery["status"] == "queued":
-            record = sourcing.rfq(db, candidate["project_id"], candidate["rfq_id"])
+        record = sourcing.rfq(db, candidate["project_id"], candidate["rfq_id"])
+        local = simulator.is_local(record)
+        # Never redirect a queued real email after someone edits the vendor contact.
+        if simulator.is_local({"contact_email": delivery["recipient"]}) != local:
+            db.execute("""
+                UPDATE project_deliveries SET status = 'failed', error = 'Vendor email changed. Review and retry this draft.'
+                WHERE id = %s AND status = 'queued'
+            """, (delivery["id"],))
+            if delivery["status"] == "queued":
+                return True
+            local = simulator.is_local({"contact_email": delivery["recipient"]})
+        if local and delivery["status"] == "queued":
+            draft = sourcing.draft(db, record["project_id"], delivery["draft_id"]) if delivery["draft_id"] else None
+            if (record["closed_at"] or (draft and (draft["status"] != "ready" or not sourcing.draft_is_current(db, draft)))
+                    or (delivery["contract_id"] and not signature.delivery_is_current(db, delivery))):
+                db.execute("UPDATE project_deliveries SET status = 'cancelled' WHERE id = %s", (delivery["id"],))
+                return True
+        elif delivery["status"] == "queued":
             try:
                 if not record["closed_at"]:
                     payload = delivery_payload(db, record, delivery)
@@ -280,6 +362,11 @@ def process_delivery(database_url: str, account: str, *, demo_config: demo_repli
             UPDATE project_deliveries SET status = 'sending', next_check = now() + interval '2 minutes',
                 attempted_at = COALESCE(attempted_at, clock_timestamp()) WHERE id = %s RETURNING attempted_at
         """, (delivery["id"],)).fetchone()["attempted_at"]
+    if local:
+        # Local demo vendors live on .invalid addresses: the simulated vendor reads a local mailbox instead of Gmail.
+        confirm_delivery(database_url, delivery, {"provider_id": f"local:{delivery['id']}", "thread_id": None},
+                         demo_config=demo_config)
+        return True
     # Commit the intent before contacting Gmail. An ambiguous send is reconciled against Sent.
     try:
         sent = mail.send_message(payload) if payload else mail.find_sent(delivery["internet_message_id"])

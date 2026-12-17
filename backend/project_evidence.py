@@ -178,6 +178,8 @@ def decision_package(
     for key, chain in chains.items():
         offer = current_offers.get(key)
         candidate = {**chain, "offer_id": offer["id"] if offer else None,
+                     "agreed_terms": offer["agreed_terms"] if offer else None,
+                     "term_sources": offer["term_sources"] if offer else None,
                      "quote_source": {key: offer[key] for key in (
                          "rfq_id", "message_id", "document_version_id", "document_page", "excerpt",
                      )} if offer else None,

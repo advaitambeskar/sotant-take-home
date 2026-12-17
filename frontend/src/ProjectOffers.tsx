@@ -4,8 +4,9 @@ import { ErrorNotice, Field, linkClass, panelClass, selectClass, useProjectActio
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
-import ProjectApprovals from "@/ProjectApprovals"
-import ProjectDecision, { eligibilityLabels } from "@/ProjectDecision"
+import { usePersonas } from "@/persona"
+import { ContractLink, useProjectContracts } from "@/ProjectContracts"
+import ProjectDecision, { DecisionEvidence, EligibilityBadge } from "@/ProjectDecision"
 import { EvidenceLink } from "@/ProjectSpecs"
 import {
   documentUrl, preferenceLabels, projectItemSectionPath, projectRoot, projectView, requestJson, rfqPath, saveJson, timeLabel,
@@ -250,10 +251,12 @@ function comparisonRows(offers: Offer[], data: Workspace): ComparisonRow[] {
   const projectId = data.project.id
   const rows: ComparisonRow[] = [
     { id: "eligibility", label: "Eligibility", values: Object.fromEntries(offers.map((offer) => [
-      offer.id, eligibilityLabels[offer.comparison.status],
+      offer.id, <EligibilityBadge status={offer.comparison.status} />,
     ])) },
     { id: "score", label: "Preference score", values: Object.fromEntries(offers.map((offer) => [
-      offer.id, offer.comparison.score === null ? "—" : offer.comparison.score.toFixed(1) + " / 100",
+      offer.id, <span className="block text-right tabular-nums">
+        {offer.comparison.score === null ? "—" : offer.comparison.score.toFixed(1) + " / 100"}
+      </span>,
     ])) },
     ...criteria.map((criterion) => ({
       id: criterion,
@@ -262,10 +265,11 @@ function comparisonRows(offers: Offer[], data: Workspace): ComparisonRow[] {
         const fact = offer.comparison.facts[criterion]
         const quoted = criterion === "price" ? [offer.currency, offer.price].filter(Boolean).join(" ")
           : criterion === "delivery" ? offer.lead_time : ""
-        return [offer.id, fact ? <div className="space-y-1">
+        const className = criterion === "price" ? "space-y-1 text-right tabular-nums" : "space-y-1"
+        return [offer.id, fact ? <div className={className}>
           <p>{fact.summary}</p>
           <p className="text-xs text-muted-foreground">{fact.evidence}</p>
-        </div> : quoted ? <div className="space-y-1">
+        </div> : quoted ? <div className={className}>
           <p>{quoted}</p><p className="text-xs text-muted-foreground">Comparison term unconfirmed</p>
         </div> : "Awaiting evidence"]
       })),
@@ -319,6 +323,10 @@ export default function ProjectOffers({ data, itemId, refresh }: {
   const decisionUrl = item && base + "/items/" + item.id + "/decision-package"
   const activeDecision = decisionState?.url === decisionUrl ? decisionState : undefined
   const decision = activeDecision?.result
+  const { current } = usePersonas()
+  const contracts = useProjectContracts(item && data.project.id, data)
+  const selection = contracts.error ? undefined : contracts.data?.items.find((entry) => entry.item_id === item?.id)
+  const recommendedId = decision?.decision.recommendation?.offer_id
   useEffect(() => {
     if (!decisionUrl) return
     const controller = new AbortController()
@@ -341,67 +349,77 @@ export default function ProjectOffers({ data, itemId, refresh }: {
     [decision, revision?.[0]])
   const columns = useMemo(() => helper.columns([
     helper.accessor("label", { header: "Comparison", meta: { rowHeader: true, cellClassName: "min-w-44 max-w-64" } }),
-    ...compared.map((offer) => helper.display({
-      id: String(offer.id),
-      header: offer.company_name + (offer.selected ? " · Finalized" : " · Offer " + offer.id),
-      meta: { cellClassName: "min-w-44 max-w-64" },
-      cell: ({ row }) => row.original.values[offer.id],
-    })),
-  ]), [compared])
+    ...compared.map((offer) => {
+      const highlight = offer.id === recommendedId ? "leading-offer" : undefined
+      return helper.display({
+        id: String(offer.id),
+        header: offer.company_name + (offer.selected ? " · Approved" : " · Offer " + offer.id),
+        meta: { headerClassName: highlight, cellClassName: "min-w-44 max-w-64 " + (highlight ?? "") },
+        cell: ({ row }) => row.original.values[offer.id],
+      })
+    }),
+  ]), [compared, recommendedId])
   const action = useProjectAction(refresh)
   const latest = data.revisions.filter((entry) => entry.item_id === item?.id && entry.approved_at)
     .reduce((number, entry) => Math.max(number, entry.number), 0)
-  const eligible = compared.filter((offer) => offer.comparison.status === "eligible")
+  const eligible = compared.filter((offer) => offer.comparison.status === "eligible" &&
+    !(selection && offer.selected && selection.return_to !== "procurement"))
   const policy = data.vendor_preferences
 
   if (!item) return <p className="text-sm text-muted-foreground">Add an item to start comparing vendors.</p>
 
   return (
     <section className="space-y-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        {itemId === undefined && <Field label="Procurement item">
+      {itemId === undefined && <div className="flex flex-wrap items-start justify-between gap-3">
+        <Field label="Procurement item">
           <select className={selectClass} value={item.id} onChange={(event) => {
             setSelectedItemId(Number(event.target.value))
             setRevisionId(undefined)
           }}>{items.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}</select>
-        </Field>}
-      </div>
+        </Field>
+      </div>}
       {activeDecision?.error && <div className="flex items-center gap-3">
         <ErrorNotice error={activeDecision.error} />
         <Button type="button" variant="outline" onClick={() => void refresh()}>Retry</Button>
       </div>}
       {!activeDecision && <p role="status" className="text-sm text-muted-foreground">Loading decision package…</p>}
-      <ProjectApprovals projectId={data.project.id} itemId={item.id} watch={data} />
-      {decision && <ProjectDecision decision={decision.decision} offers={decision.offers} projectId={data.project.id} refresh={refresh} />}
+      {decision && <ProjectDecision decision={decision.decision} offers={decision.offers}
+        projectId={data.project.id} refresh={refresh} />}
+      <ErrorNotice error={contracts.error} />
+      {selection && <ContractLink contract={selection} />}
+      {selection && current?.id === "procurement" && eligible.length > 0 &&
+        <p className="text-sm text-muted-foreground">Approving another offer cancels this contract and creates a new request for Legal.</p>}
       {decision && !revision && <p className="text-sm text-muted-foreground">
         Record an offer from an issued RFQ to compare quotes here.
       </p>}
       {revision && <>
-      <h2 className="text-lg font-semibold">Quote comparison</h2>
-      <div className="grid gap-3 sm:max-w-xl sm:grid-cols-2">
-        <Field label="Issued revision">
-          <select className={selectClass} value={revision[0]} onChange={(event) => setRevisionId(Number(event.target.value))}>
-            {revisions.map(([id, number]) => <option key={id} value={id}>Revision {number}</option>)}
-          </select>
-        </Field>
-      </div>
-      {latest > revision[1] && <p className="text-sm text-muted-foreground">
-        These quotes cover revision {revision[1]}. The latest approved spec is revision {latest}.
-      </p>}
-      <details className="text-sm">
-        <summary className="cursor-pointer font-medium">{compared.some((offer) => offer.comparison.ranking_active)
-          ? "Baseline company preference weights" : "Company preference weights"}</summary>
-        <p className="mt-2 text-muted-foreground">{policy.decision_count < policy.minimum_decisions
-          ? `Baseline weights · ${policy.decision_count} of ${policy.minimum_decisions} qualifying decisions`
-          : `Weights informed by ${policy.decision_count} qualifying decisions`}</p>
-        <dl className="mt-1 grid gap-x-6 sm:grid-cols-2 xl:grid-cols-3">
-          {criteria.map((key) => <div key={key} className="flex justify-between gap-2">
-            <dt>{preferenceLabels[key]}</dt><dd>{(100 * policy.weights[key]).toFixed(1)}%</dd>
-          </div>)}
-        </dl>
-      </details>
-      <DataTable label="Quote comparison" rows={comparisonRows(compared, data)} columns={columns} rowId={(row) => row.id} />
-      {eligible.length > 0 ? <form key={item.id + "-" + revision[0]} className={panelClass} onSubmit={(event) => {
+        <h2 className="text-base font-semibold">Quote comparison</h2>
+        <div className="grid gap-3 sm:max-w-xl sm:grid-cols-2">
+          <Field label="Issued revision">
+            <select className={selectClass} value={revision[0]} onChange={(event) => setRevisionId(Number(event.target.value))}>
+              {revisions.map(([id, number]) => <option key={id} value={id}>Revision {number}</option>)}
+            </select>
+          </Field>
+        </div>
+        {latest > revision[1] && <p className="text-sm text-muted-foreground">
+          These quotes cover revision {revision[1]}. The latest approved spec is revision {latest}.
+        </p>}
+        <details className="text-sm">
+          <summary className="cursor-pointer font-medium">{compared.some((offer) => offer.comparison.ranking_active)
+            ? "Baseline company preference weights" : "Company preference weights"}</summary>
+          <p className="mt-2 text-muted-foreground">{policy.decision_count < policy.minimum_decisions
+            ? `Baseline weights · ${policy.decision_count} of ${policy.minimum_decisions} qualifying decisions`
+            : `Weights informed by ${policy.decision_count} qualifying decisions`}</p>
+          <dl className="mt-1 grid gap-x-6 sm:grid-cols-2 xl:grid-cols-3">
+            {criteria.map((key) => <div key={key} className="flex justify-between gap-2">
+              <dt>{preferenceLabels[key]}</dt><dd>{(100 * policy.weights[key]).toFixed(1)}%</dd>
+            </div>)}
+          </dl>
+        </details>
+        <DataTable label="Quote comparison" rows={comparisonRows(compared, data)} columns={columns} rowId={(row) => row.id} />
+      </>}
+      {decision && <DecisionEvidence decision={decision.decision} projectId={data.project.id} />}
+      {current?.id === "procurement" && revision && eligible.length > 0 && <form key={item.id + "-" + revision[0]} className={panelClass} onSubmit={(event) => {
         event.preventDefault()
         const form = event.currentTarget
         const fields = new FormData(form)
@@ -412,7 +430,7 @@ export default function ProjectOffers({ data, itemId, refresh }: {
           form.reset()
         })
       }}>
-        <h3 className="font-semibold">Finalize vendor selection</h3>
+        <h3 className="font-semibold">Approve a vendor with a written rationale</h3>
         <Field label="Offer">
           <select name="offer_id" className={selectClass} required>
             <option value="">Choose an offer</option>
@@ -427,9 +445,8 @@ export default function ProjectOffers({ data, itemId, refresh }: {
         </Field>
         <Field label="Selection rationale"><Textarea name="rationale" rows={3} maxLength={4000} required /></Field>
         <ErrorNotice error={action.error} />
-        <Button type="submit" disabled={action.busy}>Finalize selection</Button>
-      </form> : <p className="text-sm text-muted-foreground">Finalization requires a reviewed quote that meets every mandatory rule on the current specification.</p>}
-      </>}
+        <Button type="submit" disabled={action.busy}>Approve vendor</Button>
+      </form>}
     </section>
   )
 }

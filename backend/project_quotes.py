@@ -3,7 +3,7 @@ from tempfile import SpooledTemporaryFile
 from typing import Annotated, Literal
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 from psycopg import Connection
@@ -11,7 +11,9 @@ from psycopg.types.json import Jsonb
 from pydantic import Field, StringConstraints
 
 from agents.vendor_preferences import ComparisonTerms, Criterion, Feature, company_key
-from backend import project_approvals as approvals
+from backend import contract_package
+from backend import project_contracts as contracts
+from backend import project_rankings as rankings
 from backend import project_evidence as evidence
 from backend import project_preferences as preferences
 from backend import project_sourcing as sourcing
@@ -195,7 +197,7 @@ def dismiss_offer(project_id: Id, run_id: Id, payload: AcceptInput, db: Db) -> d
 
 @router.post("/offers/{offer_id}/select", status_code=201)
 def select_offer(project_id: Id, offer_id: Id, payload: SelectionInput, db: Db, persona: CurrentPersona) -> dict:
-    store.project(db, project_id, lock=True)
+    project = store.project(db, project_id, lock=True)
     if bool(payload.rationale) == bool(payload.decision_token) or (payload.decision_token and payload.deciding_criterion):
         raise HTTPException(status_code=422, detail="Submit either a manual rationale or a recommendation confirmation.")
     target = store.required(db.execute("""
@@ -208,16 +210,19 @@ def select_offer(project_id: Id, offer_id: Id, payload: SelectionInput, db: Db, 
         WHERE o.item_id = %s ORDER BY selection.id DESC LIMIT 1
     """, (target["item_id"],)).fetchone()
     selected_by = persona.actor
-    prior_snapshot = (previous or {}).get("preference_decision") or {}
-    returned = previous and db.execute(
-        "SELECT 1 FROM project_approvals WHERE selection_id = %s AND decision = 'returned'", (previous["id"],),
-    ).fetchone()
-    if (previous and not returned and previous["offer_id"] == offer_id and previous["selected_by"] == selected_by and (
-        (payload.decision_token and payload.decision_token == prior_snapshot.get("accepted_token"))
-        or (not payload.decision_token and previous["rationale"] == payload.rationale
-            and prior_snapshot.get("deciding_criterion") == payload.deciding_criterion and prior_snapshot)
-    )):
-        return previous
+    if previous and previous["offer_id"] == offer_id:
+        existing = db.execute("""
+            SELECT id FROM contracts WHERE selection_id = %s AND status <> 'cancelled'
+                AND NOT (status = 'returned' AND return_to = 'procurement')
+        """,
+                              (previous["id"],)).fetchone()
+        if existing:
+            prior = previous["preference_decision"] or {}
+            if (payload.decision_token == prior.get("accepted_token")
+                    and (payload.decision_token or payload.rationale == previous["rationale"])
+                    and payload.deciding_criterion == prior.get("deciding_criterion")):
+                return {**previous, "contract_id": existing["id"]}
+            raise HTTPException(status_code=409, detail="This offer already has a contract request.")
 
     offers, company, features, package = prepare_decision(db, project_id, target["item_id"])
     if payload.decision_token and (package["token"] != payload.decision_token
@@ -227,84 +232,79 @@ def select_offer(project_id: Id, offer_id: Id, payload: SelectionInput, db: Db, 
     if offer_id not in features:
         messages = {
             "stale": "This offer covers an older spec revision. Record an offer for the latest approved revision.",
-            "superseded": "This supplier has a newer recorded offer. Review that offer before finalizing.",
-            "unmet": "This offer deviates from a mandatory requirement. Resolve the deviation before finalizing.",
-            "awaiting_evidence": "Confirm every mandatory requirement with evidence before finalizing.",
-            "reply_review": "Review the newer replies and record the current quote before finalizing.",
+            "superseded": "This supplier has a newer recorded offer. Review that offer before approving the vendor.",
+            "unmet": "This offer deviates from a mandatory requirement. Resolve the deviation before approving the vendor.",
+            "awaiting_evidence": "Confirm every mandatory requirement with evidence before approving the vendor.",
+            "reply_review": "Review the newer replies and record the current quote before approving the vendor.",
         }
         raise HTTPException(status_code=409, detail=messages[winner["comparison"]["status"]])
     rationale = package["rationale"] if payload.decision_token else payload.rationale
     criterion = None if payload.decision_token else payload.deciding_criterion
     snapshot = preferences.decision_snapshot(company, winner, offers, features, criterion)
     snapshot["accepted_token"] = payload.decision_token
+    ranking = rankings.latest(db, project_id, target["item_id"])
+    snapshot["ranking"] = jsonable_encoder(ranking["vendors"] if ranking else [])
     snapshot["decision_package"] = jsonable_encoder({
         key: value for key, value in package.items() if key not in ("token", "candidates")
     } | {"candidates": [{key: value for key, value in candidate.items() if key != "history"}
                        for candidate in package["candidates"]]})
-    return db.execute("""
+    selection = db.execute("""
         INSERT INTO project_selections (offer_id, rationale, selected_by, preference_decision)
         VALUES (%s, %s, %s, %s) RETURNING *
     """, (offer_id, rationale, selected_by, Jsonb(snapshot))).fetchone()
+    contract = contracts.request_contract(db, project, selection, winner)
+    return {**selection, "contract_id": contract["id"]}
+
+
+@router.get("/contracts/{contract_id}/package")
+def review_package(project_id: Id, contract_id: Id, db: Db) -> dict:
+    return contract_package.collect(db, project_id, contract_id)
 
 
 @router.get("/handoff")
-def download_handoff(project_id: Id, db: Db) -> StreamingResponse:
+def download_handoff(project_id: Id, db: Db, contract_id: Annotated[int | None, Query(gt=0, le=2**63 - 1)] = None) -> StreamingResponse:
     details = store.project(db, project_id)
-    selected = [entry for entry in sourcing.offers(db, project_id) if entry["selected"]]
-    if not selected:
-        raise HTTPException(status_code=409, detail="Record a vendor selection before downloading a procurement pack.")
-    approved = {entry["offer_id"]: entry for entry in approvals.require_approved(db, project_id)}
-    lines = [f"# {details['name']}", "", details["description"], "", "## Vendor selections"]
-    handoff = {"project": details, "selections": [], "conversations": {}}
+    if contract_id is None:
+        selected = [entry for entry in sourcing.offers(db, project_id) if entry["selected"]]
+        signed = {entry["offer_id"]: entry["id"] for entry in contracts.list_contracts(project_id, db)["items"]
+                  if entry["status"] == "signed"}
+        if not selected or any(entry["id"] not in signed for entry in selected):
+            raise HTTPException(status_code=409, detail="Every selected vendor needs a signed contract before download.")
+        ids = [signed[entry["id"]] for entry in selected]
+    else:
+        ids = [contract_id]
+    packages = [contract_package.collect(db, project_id, entry) for entry in ids]
+    lines = [f"# {details['name']}", "", details["description"]]
     document_ids = set()
-    for offer in selected:
-        decision = db.execute("""
-            SELECT * FROM project_selections WHERE offer_id = %s ORDER BY id DESC LIMIT 1
-        """, (offer["id"],)).fetchone()
-        terms = ComparisonTerms.model_validate(offer["comparison_terms"])
-        terms_in_pack = []
-        if terms.price:
-            basis = "total" if terms.price.basis == "item_total" else "per unit"
-            terms_in_pack.append(f"Compared price {terms.price.currency} {terms.price.amount:,f} {basis}")
-        if terms.delivery:
-            delivery = terms.delivery.date.isoformat() if terms.delivery.kind == "date" else (
-                f"{terms.delivery.days} calendar days from order"
-            )
-            terms_in_pack.append(f"Compared delivery {delivery}")
-        if terms.warranty:
-            terms_in_pack.append(f"Warranty {terms.warranty.months} months · {terms.warranty.coverage}")
-        approval = approved[offer["id"]]
-        handoff["selections"].append({"offer": offer, "decision": decision, "approval": {
-            key: approval[key] for key in ("spend", "required_stages", "requirement_reason", "decisions")}})
-        if offer["rfq_id"] not in handoff["conversations"]:
-            record = sourcing.rfq(db, project_id, offer["rfq_id"])
-            conversation = sourcing.rfq_detail(db, record)
-            handoff["conversations"][offer["rfq_id"]] = {
-                "rfq": record, "issues": conversation["issues"], "messages": conversation["messages"],
-            }
-        lines.extend([
-            "", f"### {offer['item_name']} · {offer['company_name']}", "",
-            f"Spec revision {offer['revision_number']}, RFQ {offer['rfq_id']}, issuance {offer['issue_id']}",
-            f"Offered price {offer['currency']} {offer['price']}".rstrip(), f"Lead time {offer['lead_time']}".rstrip(),
-            *terms_in_pack,
-            f"Selected by {decision['selected_by']} on {decision['selected_at'].isoformat()}", "", decision["rationale"],
-            "", "Internal approval: " + approval["requirement_reason"],
-            *(f"- {entry['stage'].title()} approved by {entry['decided_by']} on {entry['decided_at'].isoformat()}"
-              + (f": {entry['note']}" if entry["note"] else "") for entry in approval["decisions"]),
-        ])
-        if offer["document_version_id"]:
-            document_ids.add(offer["document_version_id"])
-        document_ids.update(offer["document_version_ids"])
-        document_ids.update(entry["document_version_id"] for entry in offer["requirements"]
-                            if entry["document_version_id"])
     output = SpooledTemporaryFile(max_size=4 * 1024 * 1024)
     try:
         with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
+            for package in packages:
+                contract = package["contract"]
+                terms = contract["terms"]
+                lines.extend(["", f"## {terms['item']} · {terms['vendor']}", "", package["selection"]["rationale"],
+                              f"Contract {contract['id']} · {contract['status']} · Version {contract['version']}"])
+                lines.extend(f"- Legal flag · {flag}" for flag in contract["flags"])
+                if contract["status"] == "signed":
+                    lines.append(f"Signed by {contract['signed_by_name']} on {contract['signed_at']}")
+                if contract["document_version_id"]:
+                    version = store.document_version(db, project_id, contract["document_version_id"], content=True)
+                    archive.writestr("contracts/" + version["filename"], version["content"])
+                document_ids.update(entry["id"] for entry in package["evidence_pdfs"])
             for version_id in sorted(document_ids):
                 document = store.document_version(db, project_id, version_id, content=True)
                 archive.writestr(f"evidence/document-version-{version_id}.pdf", document["content"])
             archive.writestr("Procurement summary.md", "\n".join(lines))
-            archive.writestr("Project evidence.json", json.dumps(jsonable_encoder(handoff), indent=2, ensure_ascii=False))
+            archive.writestr("Project evidence.json", json.dumps(
+                jsonable_encoder({
+                    "project": details, "contracts": packages,
+                    "selections": [{
+                        "offer": next(offer for offer in package["offers"] if offer["id"] == package["selection"]["offer_id"]),
+                        "decision": package["selection"], "contract": package["contract"],
+                    } for package in packages],
+                    "conversations": {thread["rfq"]["id"]: thread for package in packages for thread in package["threads"]},
+                }), indent=2, ensure_ascii=False,
+            ))
         output.seek(0)
     except Exception:
         output.close()
@@ -315,5 +315,6 @@ def download_handoff(project_id: Id, db: Db) -> StreamingResponse:
             while chunk := output.read(128 * 1024):
                 yield chunk
 
+    name = f"contract-{contract_id}-review" if contract_id else f"project-{project_id}-procurement"
     return StreamingResponse(chunks(), media_type="application/zip",
-                             headers={"Content-Disposition": f'attachment; filename="project-{project_id}-procurement.zip"'})
+                             headers={"Content-Disposition": f'attachment; filename="{name}.zip"'})

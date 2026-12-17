@@ -7,6 +7,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react"
 import { ErrorNotice, selectClass, useProjectAction } from "@/components/ProjectControls"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
+import { ItemTargets } from "@/ItemTargets"
 import { ImpactPreview, ItemEditor, RevisionDraftEditor } from "@/ProjectSpecs"
 import SpecDocumentPreview from "@/SpecDocumentPreview"
 import {
@@ -137,7 +138,7 @@ function RevisionScreen({ data, item, revision, revisions, tab, navigate, refres
           </div>
           {revision && <DropdownMenu.Root>
             <DropdownMenu.Trigger asChild>
-              <Button type="button" variant="outline" size="icon-lg" aria-label="Revision actions" className="bg-card">
+              <Button type="button" variant="outline" size="icon-lg" aria-label="Revision actions">
                 <Ellipsis aria-hidden="true" />
               </Button>
             </DropdownMenu.Trigger>
@@ -231,8 +232,7 @@ function RevisionScreen({ data, item, revision, revisions, tab, navigate, refres
 
 function RevisionBadge({ approved }: { approved: boolean }) {
   return (
-    <span className={cn("status-badge",
-      approved ? "bg-success-soft text-success" : "bg-warning-soft text-warning")}>
+    <span className="status-badge" data-tone={approved ? "success" : "warning"}>
       {approved ? <Check aria-hidden="true" className="size-4" /> : <FileText aria-hidden="true" className="size-4" />}
       {approved ? "Approved" : "Draft"}
     </span>
@@ -257,10 +257,10 @@ function AttachmentBanner({ projectId, file, attachments, select, preview }: {
         </select>}
       </div>
       <div className="flex gap-2.5">
-        <Button type="button" variant="outline" size="lg" className="bg-card" onClick={(event) => preview(event.currentTarget)}>
+        <Button type="button" variant="outline" size="lg" onClick={(event) => preview(event.currentTarget)}>
           <Eye aria-hidden="true" /> Preview
         </Button>
-        <Button asChild variant="outline" size="icon-lg" className="bg-card">
+        <Button asChild variant="outline" size="icon-lg">
           <a href={documentDownloadUrl(projectId, file.id)} aria-label={"Download " + file.filename} title="Download PDF">
             <Download aria-hidden="true" />
           </a>
@@ -372,6 +372,7 @@ function ItemDetails({ item, projectId, refresh }: { item: Item; projectId: numb
         <summary className="cursor-pointer font-semibold text-primary">Edit item details</summary>
         <ItemEditor projectId={projectId} item={item} refresh={refresh} />
       </details>
+      <ItemTargets item={item} projectId={projectId} refresh={refresh} />
     </section>
   )
 }

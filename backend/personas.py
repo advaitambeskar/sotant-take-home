@@ -12,7 +12,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 
 PersonaId = Literal["procurement", "legal", "finance", "director"]
-ApprovalStage = Literal["legal", "finance", "director"]
+ApprovalStage = Literal["finance", "director"]
 PERSONA_HEADER = "X-Sotant-Persona"
 DEFAULT_PERSONA: PersonaId = "procurement"
 READ_METHODS = {"GET", "HEAD", "OPTIONS"}
@@ -46,10 +46,10 @@ PERSONAS: dict[str, Persona] = {persona.id: persona for persona in (
             "Imports specs and vendors, sends RFQs, records quotes and selects vendors.",
             frozenset({"procure"})),
     Persona("legal", "Terry", "Legal counsel",
-            "Reviews the selected vendor's warranty, certification and contract terms.",
-            frozenset({"approve_legal"}), "legal"),
+            "Drafts supply agreements and sends approved contracts for signature.",
+            frozenset({"draft_contract"})),
     Persona("finance", "Sam", "Finance controller",
-            "Sets project budgets and approves committed spend before payment.",
+            "Sets project budgets and reviews contracts.",
             frozenset({"approve_finance", "set_budget"}), "finance"),
     Persona("director", "Alex", "Operations director",
             "Gives final sign-off on purchases above the spend threshold.",

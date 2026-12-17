@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react"
 
 export type PersonaId = "procurement" | "legal" | "finance" | "director"
-export type ApprovalStage = "legal" | "finance" | "director"
+export type ApprovalStage = "finance" | "director"
 export type Persona = {
   id: PersonaId
   name: string

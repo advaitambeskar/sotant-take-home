@@ -62,6 +62,12 @@ def retrieve_vendors(vendors: list[dict], item: dict) -> list[Candidate]:
         for entry in vendor["extra_fields"]:
             if entry["value"] is not None and normalize_heading(entry["header"]) in CAPABILITY_FIELDS:
                 fields.setdefault(entry["header"], str(entry["value"])[:800])
+        if vendor.get("profile_source") == "manual":
+            # Officer edits to a profile are evidence too; imported profiles repeat the source columns above.
+            for label, value in (("Capabilities (profile)", vendor.get("profile_capabilities")),
+                                 ("Certifications (profile)", ", ".join(vendor.get("profile_certifications") or []))):
+                if value:
+                    fields[label] = value[:800]
         if not fields:
             continue
         catalog = " ".join(fields.values())

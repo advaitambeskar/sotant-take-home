@@ -15,6 +15,10 @@ const runLabels: Record<Run["kind"], string> = {
   match_vendors: "Vendor matching",
   extract_quote: "Quote extraction",
   analyze_reply: "Vendor reply review",
+  negotiate: "Negotiation",
+  vendor_reply: "Simulated reply",
+  regret: "Regret email",
+  draft_contract: "Contract drafting",
 }
 
 function RunCard({ data, itemId, run, refresh }: {
@@ -37,7 +41,7 @@ function RunCard({ data, itemId, run, refresh }: {
         {runLabels[run.kind]} · {run.status} · {timeLabel(run.created_at)}
       </summary>
       <ErrorNotice error={action.error || run.error || ""} />
-      {run.status === "failed" && <Button variant="outline" size="sm" disabled={action.busy}
+      {run.status === "failed" && run.kind !== "draft_contract" && <Button variant="outline" size="sm" disabled={action.busy}
         onClick={() => void action.run(async () => { await saveJson(url + "/retry", {}) })}>Retry run</Button>}
       {run.rfq_id && <a className={linkClass + " block text-sm"} href={associatedRfqPath(run.rfq_id)}>Open associated RFQ</a>}
       {run.result?.summary && <p className="text-sm whitespace-pre-wrap">{run.result.summary}</p>}

@@ -11,7 +11,9 @@ from uuid import uuid4
 from fastapi import HTTPException
 from psycopg import Connection
 
+from backend import contract_signature as signature
 from backend import project_mail as mail
+from backend import project_negotiations as negotiations
 from backend import project_store as store
 from backend.vendor_store import connect
 
@@ -60,9 +62,9 @@ def load_config(buyer_email: str) -> Config | None:
 
 def enqueue(db: Connection, config: Config, record: dict, delivery: dict, sent: dict, draft_kind: str) -> None:
     if (record["closed_at"] or delivery["recipient"].casefold() != config.vendor_email
-            or draft_kind not in ("rfq_draft", "follow_up", "reply_follow_up")):
+            or draft_kind not in ("rfq_draft", "follow_up", "reply_follow_up", "negotiation", "contract_signature")):
         return
-    eligible = tuple(SCENARIOS)
+    eligible = ("contract_signature",) if draft_kind == "contract_signature" else tuple(SCENARIOS)
     if draft_kind == "reply_follow_up":
         eligible = ("complete_quote", "partial_quote", "clarification")
     db.execute("""
@@ -80,7 +82,7 @@ def match_incoming(db: Connection, rfq_id: int, account: str, thread_id: str, me
     if not message_ids:
         return {}
     rows = db.execute("""
-        SELECT reply.internet_message_id, reply.vendor_email, delivery.attempted_at,
+        SELECT reply.internet_message_id, reply.vendor_email, delivery.attempted_at, delivery.contract_id, reply.delivery_id,
                imported.provider_id AS imported_id
         FROM project_demo_replies reply JOIN project_deliveries delivery ON delivery.id = reply.delivery_id
         LEFT JOIN project_messages imported ON imported.rfq_id = reply.rfq_id
@@ -134,6 +136,18 @@ def finish(database_url: str, job: dict, status: str, error: str | None = None, 
 
 def generate(database_url: str, job: dict, write_reply: Callable[[str, str, str | None], str]) -> str | None:
     with connect(database_url) as db:
+        if job["scenario"] == "contract_signature":
+            body = signature.simulated_reply(db, job["delivery_id"])
+            if not body:
+                finish(database_url, job, "cancelled")
+                return None
+            saved = db.execute("""
+                UPDATE project_demo_replies SET body = %s
+                WHERE delivery_id = %s AND attempt = %s AND status = 'queued' RETURNING body
+            """, (body, job["delivery_id"], job["attempt"])).fetchone()
+            return saved["body"] if saved else None
+        if db.execute("SELECT id FROM negotiations WHERE rfq_id = %s LIMIT 1", (job["rfq_id"],)).fetchone():
+            return generate_negotiated(database_url, db, job)
         previous = db.execute("""
             SELECT body FROM project_demo_replies
             WHERE rfq_id = %s AND vendor_email = %s AND status = 'sent'
@@ -148,6 +162,21 @@ def generate(database_url: str, job: dict, write_reply: Callable[[str, str, str 
             UPDATE project_demo_replies SET body = %s WHERE delivery_id = %s AND attempt = %s AND status = 'queued'
             RETURNING body
         """, (body, job["delivery_id"], job["attempt"])).fetchone()
+    return saved["body"] if saved else None
+
+
+def generate_negotiated(database_url: str, db: Connection, job: dict) -> str | None:
+    """A negotiated RFQ gets the scenario simulator: code sets the vendor's position and the model only words it."""
+    delivery = db.execute("SELECT draft_id FROM project_deliveries WHERE id = %s", (job["delivery_id"],)).fetchone()
+    body = negotiations.simulated_reply(db, job["rfq_id"], job["delivery_id"], delivery["draft_id"])
+    if not body:
+        db.commit()
+        finish(database_url, job, "cancelled")
+        return None
+    saved = db.execute("""
+        UPDATE project_demo_replies SET body = %s, scenario = 'negotiated'
+        WHERE delivery_id = %s AND attempt = %s AND status = 'queued' RETURNING body
+    """, (body[:8_000], job["delivery_id"], job["attempt"])).fetchone()
     return saved["body"] if saved else None
 
 
@@ -174,6 +203,8 @@ def start_send(database_url: str, job: dict, thread_id: str) -> bool:
                          (job["rfq_id"],)).fetchone()
         can_send = (not rfq["closed_at"] and rfq["gmail_thread_id"] == job["buyer_thread_id"]
                     and rfq["gmail_account"] == job["buyer_email"])
+        if can_send and job["scenario"] == "contract_signature":
+            can_send = signature.signature_context(db, job["delivery_id"]) is not None
         row = db.execute("""
             UPDATE project_demo_replies SET status = %s, next_check = now() + interval '1 minute',
                 send_started_at = CASE WHEN %s THEN clock_timestamp() END, sender_thread_id = %s, error = NULL

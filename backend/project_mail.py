@@ -63,8 +63,9 @@ def read_thread(thread_id: str, vendor_email: str, account: str) -> list[dict]:
                 continue
             payload = message["payload"]
             headers = {entry["name"].casefold(): entry["value"] for entry in payload.get("headers", [])}
+            # Skip absent headers: strict getaddresses returns [("", "")] for the whole list if any value is empty.
             participants.update(address.casefold() for _, address in getaddresses(
-                [headers.get(name, "") for name in ("from", "to", "cc", "bcc")]
+                [headers[name] for name in ("from", "to", "cc", "bcc") if headers.get(name)]
             ))
             senders = {address.casefold() for _, address in getaddresses([headers.get("from", "")])}
             result.append({

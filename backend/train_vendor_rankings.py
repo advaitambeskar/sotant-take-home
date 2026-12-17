@@ -38,6 +38,7 @@ def match_history(db: Connection, at: datetime) -> dict[tuple[int, int], list[di
         SELECT project_id, id, run_key, finished_at, result FROM project_runs
         WHERE kind = 'match_vendors' AND status = 'succeeded' AND finished_at <= %s
           AND result->>'generated_with' = 'model' AND result->'selection_snapshot'->>'version' = %s
+          AND result->>'rerank_of' IS NULL  -- re-ranks reuse an earlier assessment
         ORDER BY finished_at, id
     """, (at, str(FEATURE_VERSION))).fetchall():
         result = row["result"]

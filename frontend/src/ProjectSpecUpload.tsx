@@ -18,6 +18,9 @@ export function ExtractedItems({ projectId, run, documents, refresh }: ReviewPro
       {unread.length > 0 && <p role="status" className="text-sm text-muted-foreground">
         No searchable text in {unread.map(filename).join(", ")}.
       </p>}
+      {run.result?.auto_accept_error && <p role="status" className="text-sm text-muted-foreground">
+        These items weren't added automatically: {run.result.auto_accept_error} Review and add them below.
+      </p>}
       <ErrorNotice error={action.error} />
       {run.result?.items?.map((item, index) => {
         const id = run.accepted[index] || saved[index]

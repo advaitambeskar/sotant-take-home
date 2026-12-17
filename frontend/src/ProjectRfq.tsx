@@ -5,13 +5,14 @@ import { ErrorNotice, Field, linkClass, panelClass, selectClass, useProjectActio
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
+import NegotiationPanel from "@/NegotiationPanel"
 import { EvidenceLink, SpecChanges, SpecFiles } from "@/ProjectSpecs"
 import { QuoteProposalReview, RfqQuoteForm } from "@/ProjectOffers"
 import VendorRfqWorkspace, {
   fileSize, PdfBadge, RfqAttachmentPicker, rfqAttachmentLimit, rfqSpecFiles, type RfqTab,
 } from "@/VendorRfqWorkspace"
 import {
-  documentUrl, projectItemPath, projectRoot, requestJson, saveJson, timeLabel,
+  documentUrl, isLocalMailbox, projectItemPath, projectRoot, requestJson, saveJson, timeLabel,
   type Draft, type Message, type RfqDetail, type Workspace,
 } from "@/projectApi"
 import { actionAnchor, quoteProposalAnchor, type VendorOutreach } from "@/vendorOutreach"
@@ -109,7 +110,9 @@ function DraftEditor({ draft, detail, data, compose, readOnly, refresh }: {
   const delivering = draft.delivery_status === "queued" || draft.delivery_status === "sending"
   const status = readOnly && draft.status === "ready"
     ? (draft.delivery_status === "cancelled" ? "cancelled" : "outdated") : draft.status
-  const clarification = draft.kind === "reply_follow_up"
+  // Replies in an existing thread carry no spec attachments and can't be recorded as a new issuance.
+  const clarification = draft.kind === "reply_follow_up" || draft.kind === "negotiation" || draft.kind === "regret"
+  const replyLabel = draft.kind === "regret" ? "Regret email" : draft.kind === "negotiation" ? "Negotiation reply" : "Reply clarification"
   const threadSubject = detail.rfq.gmail_thread_id
     ? detail.messages.filter((message) => message.internet_message_id).at(-1)?.subject
     : undefined
@@ -169,7 +172,7 @@ function DraftEditor({ draft, detail, data, compose, readOnly, refresh }: {
     const recipient = detail.rfq.contact_name ? detail.rfq.contact_name + " (" + detail.rfq.company_name + ")" : detail.rfq.contact_email
     return (
       <form id={"draft-" + draft.id} tabIndex={-1} className={panelClass + " scroll-mt-4 p-4 sm:p-[18px]"} onSubmit={save}>
-        {clarification && <h2 className="text-sm font-semibold">Reply clarification</h2>}
+        {clarification && <h2 className="text-sm font-semibold">{replyLabel}</h2>}
         {draft.kind === "follow_up" && <h2 className="text-sm font-semibold">Spec revision follow-up</h2>}
         <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-center gap-x-4 gap-y-2.5 text-sm sm:grid-cols-[4.1rem_minmax(0,1fr)]">
           <span className="font-medium text-muted-foreground">To</span>
@@ -218,7 +221,8 @@ function DraftEditor({ draft, detail, data, compose, readOnly, refresh }: {
           <Button type="button" variant="outline" size="sm" disabled={!editable || dirty} onClick={recordSent}>Record as sent</Button>
         </div>}
         {delivering && <p role="status" className="text-sm text-muted-foreground">
-          {draft.delivery_status === "queued" ? "Queued for Gmail" : "Confirming Gmail delivery"}
+          {isLocalMailbox(detail.rfq.contact_email) ? "Sending to the demo mailbox"
+            : draft.delivery_status === "queued" ? "Queued for Gmail" : "Confirming Gmail delivery"}
         </p>}
         {copied && <p role="status" className="text-sm text-muted-foreground">Message copied.</p>}
         <ErrorNotice error={action.error || copyError || draft.delivery_error || (oversize ? "Gmail attachments must total 25 MB or less." : "")} />
@@ -244,7 +248,7 @@ function DraftEditor({ draft, detail, data, compose, readOnly, refresh }: {
           <div className="flex flex-wrap items-center justify-end gap-2">
             {dirty && <span className="text-xs text-muted-foreground">Save changes before sending.</span>}
             <Button type="button" className="min-w-32" disabled={!canSend} onClick={send}>
-              <Send aria-hidden="true" /> {draft.delivery_status === "failed" ? "Retry send" : draft.kind === "rfq_draft" ? "Send RFQ" : "Send reply"}
+              <Send aria-hidden="true" /> {draft.delivery_status === "failed" ? "Retry send" : draft.kind === "rfq_draft" ? "Send RFQ" : draft.kind === "regret" ? "Approve and send" : "Send reply"}
             </Button>
           </div>
         </div>
@@ -255,7 +259,7 @@ function DraftEditor({ draft, detail, data, compose, readOnly, refresh }: {
   return (
     <details id={"draft-" + draft.id} tabIndex={-1} className={panelClass + " scroll-mt-4"} open={pending ? true : undefined}>
       <summary className="cursor-pointer font-medium">
-        {clarification ? "Reply clarification" : draft.kind === "follow_up" ? "Spec revision follow-up" : "RFQ draft"} · {status}
+        {clarification ? replyLabel : draft.kind === "follow_up" ? "Spec revision follow-up" : "RFQ draft"} · {status}
       </summary>
       {changes.length > 0 && <SpecChanges projectId={projectId} documents={data.documents} items={changes} />}
       {!clarification && specs.length > 0 && <div className="space-y-2 text-sm">
@@ -283,7 +287,8 @@ function DraftEditor({ draft, detail, data, compose, readOnly, refresh }: {
       {draft.kind === "rfq_draft" && pending && <p className="text-sm text-muted-foreground">
         Sending starts Gmail monitoring and schedules one reminder after 72 hours without a reply.
       </p>}
-      {delivering && <p role="status" className="text-sm">{draft.delivery_status === "queued" ? "Queued for Gmail" : "Confirming Gmail delivery"}</p>}
+      {delivering && <p role="status" className="text-sm">{isLocalMailbox(detail.rfq.contact_email) ? "Sending to the demo mailbox"
+            : draft.delivery_status === "queued" ? "Queued for Gmail" : "Confirming Gmail delivery"}</p>}
       <form className="space-y-3" onSubmit={save}>
         <Field label="Subject"><Input value={threadSubject ?? subject} onChange={(event) => setSubject(event.target.value)}
           required maxLength={200} readOnly={!pending || delivering || Boolean(detail.rfq.gmail_thread_id)} /></Field>
@@ -297,7 +302,7 @@ function DraftEditor({ draft, detail, data, compose, readOnly, refresh }: {
             <div className="flex flex-wrap gap-2">
               <Button size="sm" type="submit" disabled={!dirty || action.busy}>Save draft</Button>
               <Button size="sm" type="button" disabled={!canSend} onClick={send}>
-                {draft.delivery_status === "failed" ? "Retry send via Gmail" : "Send via Gmail"}</Button>
+                {draft.delivery_status === "failed" ? "Retry send via Gmail" : draft.kind === "regret" ? "Approve and send" : "Send via Gmail"}</Button>
               <Button size="sm" type="button" variant="outline" onClick={() => void copy()}>{copied ? "Copied" : "Copy body"}</Button>
               <Button size="sm" asChild variant="outline"><a href="https://mail.google.com/" target="_blank" rel="noreferrer">Open Gmail</a></Button>
               {!clarification && <Button size="sm" type="button" variant="outline" disabled={dirty || action.busy} onClick={recordSent}>Record as sent</Button>}
@@ -374,7 +379,7 @@ function Correspondence({ detail, projectId, showMessageForm, refresh }: {
       )}
       {detail.messages.length === 0 && <p className="text-sm text-muted-foreground">No messages yet.</p>}
       {detail.messages.map((message) => (
-        <details id={"message-" + message.id} tabIndex={-1} className={panelClass + " scroll-mt-4"} key={message.id}
+        <details id={"message-" + message.id} tabIndex={-1} className="glass-tile scroll-mt-4 space-y-4 p-4 sm:p-5" key={message.id}
           open={message.id === detail.messages.at(-1)?.id ? true : undefined}>
           <summary className="cursor-pointer text-sm font-medium">
             {message.direction === "inbound" ? "Vendor reply" : "Sent"} · {message.subject || message.sender || "Message"} · {timeLabel(message.sent_at)}
@@ -428,7 +433,10 @@ export default function ProjectRfq({ data, rfqId, itemId, focusedVendor, refresh
   const summary = data.rfqs.find((rfq) => rfq.id === rfqId)
   const nextActionAnchor = summary?.next_action && actionAnchor(summary.next_action)
   const delivering = detail?.drafts.some((draft) => draft.delivery_status === "queued" || draft.delivery_status === "sending")
-  const watching = !!detail?.rfq.gmail_thread_id && !detail?.rfq.closed_at
+  const local = detail ? isLocalMailbox(detail.rfq.contact_email) : false
+  const localPending = local && (detail?.negotiations.some((entry) => !entry.paused && entry.status === "awaiting_vendor")
+    || Boolean(detail?.issues.length && !detail.messages.some((message) => message.direction === "inbound")))
+  const watching = Boolean(detail && !detail.rfq.closed_at && (detail.rfq.gmail_thread_id || localPending))
   const loaded = detail !== null
   const vendorView = Boolean(focusedVendor)
   const drafts = detail?.drafts.filter((draft) => !vendorView || draft.input.items.some((item) => item.item_id === itemId)) ?? []
@@ -495,12 +503,12 @@ export default function ProjectRfq({ data, rfqId, itemId, focusedVendor, refresh
   useEffect(() => {
     if (!watching && !delivering) return
     const controller = new AbortController()
-    const interval = window.setInterval(() => void load(controller.signal), delivering ? 2500 : 15000)
+    const interval = window.setInterval(() => void load(controller.signal), delivering || localPending ? 1000 : 15000)
     return () => {
       controller.abort()
       window.clearInterval(interval)
     }
-  }, [load, watching, delivering])
+  }, [load, watching, delivering, localPending])
 
   async function reload() {
     await Promise.all([load(), refresh()])
@@ -515,11 +523,13 @@ export default function ProjectRfq({ data, rfqId, itemId, focusedVendor, refresh
   const quotePending = rfqRuns.some((run) => run.kind === "extract_quote" && (run.status === "queued" || run.status === "running"))
   const showQuoteReview = proposals.length > 0 || quotePending
   const correspondence = <Correspondence detail={detail} projectId={projectId} showMessageForm={!vendorView} refresh={reload} />
+  const negotiationPanel = <NegotiationPanel projectId={projectId} negotiations={detail.negotiations} refresh={reload} />
   const toggleClosed = () => void action.run(async () => {
     await saveJson(base, { closed: !detail.rfq.closed_at }, "PATCH")
   })
   const statusNote = <>
     <ErrorNotice error={error || action.error || detail.rfq.mail_error || detail.reminder?.error || ""} />
+    {localPending && !delivering && <p role="status" className="text-sm text-muted-foreground">Waiting for the simulated vendor…</p>}
     {detail.reminder?.status === "sent" && <p className="text-sm text-muted-foreground">Automatic reminder sent.</p>}
   </>
   const quoteReview = showQuoteReview && <div id="quote-review" tabIndex={-1} className={panelClass + " scroll-mt-4"}>
@@ -601,7 +611,7 @@ export default function ProjectRfq({ data, rfqId, itemId, focusedVendor, refresh
           <h3 className="font-semibold">{detail.rfq.closed_at ? "This RFQ is closed" : "Prepare an RFQ"}</h3>
           {issuanceForm}
         </section>,
-        correspondence: <>{quoteReview}{correspondence}{replyReviews}</>,
+        correspondence: <>{negotiationPanel}{quoteReview}{correspondence}{replyReviews}</>,
         details: <>
           <section className={panelClass}>
             <h3 className="font-semibold">{detail.rfq.subject}</h3>
@@ -627,6 +637,7 @@ export default function ProjectRfq({ data, rfqId, itemId, focusedVendor, refresh
         </Button>
       </div>
       {statusNote}
+      {negotiationPanel}
       {showQuoteReview && (
         <section aria-label="Open actions" className="space-y-3">
           <h3 className="font-semibold">Open actions</h3>

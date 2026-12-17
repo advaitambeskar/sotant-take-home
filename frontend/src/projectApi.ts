@@ -1,9 +1,34 @@
 import { withPersona } from "@/persona"
 
 export type ProjectSummary = { id: number; name: string; created_at: string }
-export type Project = ProjectSummary & { description: string }
+export type Project = ProjectSummary & {
+  description: string
+  default_need_by: string | null
+  default_min_warranty_months: number | null
+  target_discount_pct: number | string
+  max_negotiation_rounds: number
+}
 type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue }
-export type Item = { id: number; name: string; reference: string; quantity: string; attributes: Record<string, JsonValue> }
+export type TargetField = "target_unit_price" | "walk_away_unit_price" | "need_by" | "min_warranty_months"
+export type TargetSource = "officer" | "spec" | "project_default" | "derived"
+export type TargetEvidence = {
+  field: string; value: string; currency: string; excerpt: string; page: number; document_version_id: number
+}
+export type Item = {
+  closed_at?: string | null
+  id: number
+  name: string
+  reference: string
+  quantity: string
+  attributes: Record<string, JsonValue>
+  target_unit_price: number | string | null
+  walk_away_unit_price: number | string | null
+  target_currency: string
+  need_by: string | null
+  min_warranty_months: number | null
+  targets_source: Partial<Record<TargetField, TargetSource>>
+  targets_evidence: TargetEvidence[]
+}
 export type DocumentVersion = {
   id: number
   document_id: number
@@ -48,7 +73,7 @@ export type VendorSelectionEvidence = {
   revision_number?: number | null
 }
 export type OutreachAction = { created_at: string } & (
-  | { kind: "retry_send" | "review_follow_up" | "review_rfq"; draft_id: number }
+  | { kind: "retry_send" | "review_regret" | "review_follow_up" | "review_rfq"; draft_id: number }
   | { kind: "review_quote"; run_id: number; index: number }
 )
 export type Rfq = Omit<Vendor, "vendor_id"> & {
@@ -101,7 +126,7 @@ export type Message = {
 }
 export type Draft = {
   id: number
-  kind: "follow_up" | "rfq_draft" | "reply_follow_up"
+  kind: "follow_up" | "rfq_draft" | "reply_follow_up" | "negotiation" | "regret"
   status: "ready" | "dismissed" | "superseded" | "sent"
   subject: string
   body: string
@@ -118,8 +143,58 @@ type ReplyResult = {
   questions: string[]
   unread_attachments: string[]
 }
+export type NegotiationTerms = {
+  unit_price: string | null
+  currency: string | null
+  lead_time_days: number | null
+  warranty_months: number | null
+  validity_days: number | null
+}
+export type NegotiationLimits = {
+  currency: string
+  target_unit_price: string | null
+  walk_away_unit_price: string | null
+  need_by: string | null
+  min_warranty_months: number | null
+  max_rounds: number
+}
+export type GuardrailResult = { check: string; passed: boolean; detail: string }
+export type NegotiationTurn = {
+  id: number
+  round: number
+  action: "ask" | "counter" | "accept" | "escalate" | "walk_away" | "close"
+  outcome: string
+  proposed_terms: NegotiationTerms | null
+  questions: string[]
+  rationale: string
+  guardrail_results: GuardrailResult[]
+  draft_id: number | null
+  draft_status: Draft["status"] | null
+  draft_body: string | null
+  delivery_status: Draft["delivery_status"]
+  inbound_message_id: number | null
+  auto_sent: boolean
+  sent_at: string | null
+  created_at: string
+}
+export type Negotiation = {
+  id: number
+  item_id: number
+  item_name: string
+  status: "awaiting_vendor" | "awaiting_officer" | "agreed" | "walked_away" | "disqualified" | "vendor_declined"
+  round: number
+  limits: NegotiationLimits
+  vendor_terms: NegotiationTerms & { final?: boolean }
+  agreed_terms: NegotiationTerms | null
+  agreed_offer_id: number | null
+  paused: boolean
+  escalation_reason: string | null
+  simulated_scenario: string | null
+  turns: NegotiationTurn[]
+}
 export type RfqDetail = {
   rfq: Rfq; issues: Issue[]; messages: Message[]; drafts: Draft[]
+  negotiations: Negotiation[]
   active_draft_ids: number[]
   quote_proposals: QuoteProposal[]
   reply_reviews: { id: number; status: Run["status"]; error: string | null; message_id: number; result: ReplyResult | null }[]
@@ -195,6 +270,8 @@ type EvidenceEvent = EvidenceSource & {
   facts: EvidenceFact[]
 }
 export type DecisionCandidate = {
+  agreed_terms: NegotiationTerms | null
+  term_sources: Record<string, { message_id: number; excerpt: string; attachment?: string; page?: number }> | null
   company_name: string
   rfq_id: number
   offer_id: number | null
@@ -234,6 +311,7 @@ export type QuoteProposal = {
 export type Run = {
   id: number
   kind: "follow_up" | "rfq_draft" | "extract_specs" | "match_vendors" | "extract_quote" | "analyze_reply"
+    | "negotiate" | "vendor_reply" | "regret" | "draft_contract"
   rfq_id: number | null
   item_id?: number | null
   status: "queued" | "running" | "succeeded" | "failed" | "superseded"
@@ -256,6 +334,7 @@ export type Run = {
     generated_with?: string
     summary?: string
     unread_document_version_ids?: number[]
+    auto_accept_error?: string
   } | null
 }
 export type Activity = { kind: string; label: string; at: string; item_id: number | null; rfq_id: number | null }
@@ -270,6 +349,37 @@ export type Workspace = {
   runs: Run[]
   next_run_cursor: number | null
   activity: Activity[]
+  rankings: ItemRankings | null
+}
+
+export type CommercialFit = { fit: number; known: boolean; summary: string; weight: number }
+export type DisqualifyReason = { requirement_id: string; requirement: string; label: string; excerpt: string }
+export type RankedVendor = {
+  id: number
+  vendor_id: number
+  supplier_id: number
+  rank: number | null
+  status: "shortlisted" | "eligible" | "disqualified"
+  manual: boolean
+  score: number | string | null
+  score_breakdown: Partial<Record<"price" | "delivery" | "warranty", CommercialFit>>
+  disqualify_reasons: DisqualifyReason[]
+  meets_count: number
+  open_mandatory_count: number
+  company_name: string
+  contact_name: string
+  rfq_id: number | null
+  issued: boolean | null
+  negotiation_status: Negotiation["status"] | null
+}
+export type ItemRankings = {
+  run_id: number
+  revision_id: number
+  revision_number: number
+  generated_with: "model" | "keywords"
+  ranked_at: string
+  shortlist_size: number
+  vendors: RankedVendor[]
 }
 
 export async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
@@ -292,6 +402,13 @@ export function saveJson<T = unknown>(url: string, data: unknown, method = "POST
   })
 }
 
+export const contractPath = (projectId: number, contractId: number) => "/project/" + projectId + "/contracts/" + contractId
+const contractLabels: Record<string, string> = {
+  requested: "Requested from Legal", drafting: "Drafting", draft_ready: "Draft ready",
+  in_review: "In internal review", approved: "Approved for signature", sent: "Sent for signature",
+  returned: "Returned", cancelled: "Cancelled", signed: "Signed",
+}
+export const contractStatus = (status: string) => contractLabels[status] ?? status
 export const projectRoot = (id: number) => "/api/projects/" + id
 export const projectItemsPath = (projectId: number) => "/project/" + projectId + "/items"
 export type SpecificationTab = "requirements" | "details" | "history"
@@ -311,6 +428,7 @@ export const projectItemSectionPath = (projectId: number, itemId: number, sectio
   projectItemPath(projectId, itemId) + (section === "spec" ? "" : "/" + section)
 export const projectView = (id: number, view: string, params?: Record<string, string>) =>
   "/project/" + id + "?" + new URLSearchParams({ view, ...params }).toString()
+export const isLocalMailbox = (email: string) => email.trim().toLowerCase().endsWith(".invalid")
 export const rfqPath = (projectId: number, rfqId: number, itemId?: number) =>
   itemId ? projectItemSectionPath(projectId, itemId, "rfqs") + "/" + rfqId : projectView(projectId, "rfqs", { rfq: String(rfqId) })
 export const itemVendorPath = (projectId: number, itemId: number, vendorId: number, rfqId?: number) =>

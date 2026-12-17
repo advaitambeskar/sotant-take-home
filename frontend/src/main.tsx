@@ -1,7 +1,8 @@
 import { StrictMode, type ReactNode } from "react"
 import { createRoot } from "react-dom/client"
 import Playground from "@/App"
-import ApprovalsPage from "@/ApprovalsPage"
+import InboxPage from "@/InboxPage"
+import ContractPage from "@/ContractPage"
 import ProjectsPage, { NewProjectPage } from "@/ProjectsPage"
 import ProjectWorkspace from "@/ProjectWorkspace"
 import { itemSections, projectItemPath, projectItemSectionPath, projectItemsPath } from "@/projectApi"
@@ -26,7 +27,7 @@ const projectsPage: Page = { title: "Projects", content: <ProjectsPage />, secti
 const pages: Record<string, Page | undefined> = {
   "/": projectsPage,
   "/vendors": vendorPage,
-  "/approvals": { title: "Approvals", content: <ApprovalsPage />, section: "approvals" },
+  "/inbox": { title: "Inbox", content: <InboxPage />, section: "inbox" },
   "/project": projectsPage,
   "/project/new": {
     title: "Create a new project",
@@ -68,7 +69,13 @@ const projectPage: Page | undefined = Number.isSafeInteger(projectId) && project
       section: "projects",
     }
   : undefined
-const page = pages[pathname] ?? projectPage ?? vendorPage
+const contractRoute = /^\/project\/(\d+)\/contracts\/(\d+)$/.exec(pathname)
+const contractPage: Page | undefined = contractRoute ? {
+  title: "Supply agreement",
+  content: <ContractPage projectId={Number(contractRoute[1])} contractId={Number(contractRoute[2])} />,
+  section: "projects",
+} : undefined
+const page = pages[pathname] ?? contractPage ?? projectPage ?? vendorPage
 document.title = page.title
 
 createRoot(document.getElementById("root")!).render(

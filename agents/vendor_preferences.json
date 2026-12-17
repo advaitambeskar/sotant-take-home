@@ -8,6 +8,11 @@
     "relationship": 1,
     "spec_fit": 1
   },
+  "commercial_weights": {
+    "price": 0.4,
+    "delivery": 0.35,
+    "warranty": 0.25
+  },
   "minimum_decisions": 3,
   "maximum_score_gap": 15,
   "step_percentage_points": 1,

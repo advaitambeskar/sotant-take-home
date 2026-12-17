@@ -86,7 +86,7 @@ export function RfqAttachmentPicker({ available, disabled, add }: {
       </Dialog.Trigger>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-foreground/50" />
-        <Dialog.Content className="surface fixed top-1/2 left-1/2 z-50 max-h-[90dvh] w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 space-y-4 overflow-y-auto p-5 text-foreground shadow-lg">
+        <Dialog.Content className="floating-surface fixed top-1/2 left-1/2 z-50 max-h-[90dvh] w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 space-y-4 overflow-y-auto rounded-panel p-5 text-foreground">
           <div>
             <Dialog.Title className="text-lg font-semibold">Add an attachment</Dialog.Title>
             <Dialog.Description className="mt-1 text-sm text-muted-foreground">Choose saved PDF versions from this project.</Dialog.Description>
@@ -133,7 +133,7 @@ export default function VendorRfqWorkspace({
   const { rfq } = detail
   const back = projectItemSectionPath(projectId, item.id, "rfqs")
   const latest = data.revisions.find((entry) => entry.item_id === item.id && entry.approved_at)
-  const specItems = draft && draft.kind !== "reply_follow_up" ? draft.input.items
+  const specItems = draft && (draft.kind === "rfq_draft" || draft.kind === "follow_up") ? draft.input.items
     : (detail.issues.find((issue) => issue.items.some((entry) => entry.item_id === item.id))?.items
       ?? (latest ? [{ ...latest, revision_id: latest.id }] : []))
   const files = rfqSpecFiles(data, specItems)

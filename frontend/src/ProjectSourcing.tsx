@@ -6,6 +6,7 @@ import { ErrorNotice, Field, linkClass, panelClass, selectClass, useProjectActio
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import ProjectRfq from "@/ProjectRfq"
+import VendorRanking from "@/VendorRanking"
 import { RfqThreadSelector } from "@/VendorRfqWorkspace"
 import {
   dateLabel, itemVendorPath, preferenceLabels, projectItemSectionPath, projectRoot, projectView, requestJson, rfqPath,
@@ -95,7 +96,7 @@ function SelectionTooltip({ selection, href, name }: { selection: VendorSelectio
     </Tooltip.Trigger>
     <Tooltip.Portal>
       <Tooltip.Content side="right" align="start" sideOffset={8} collisionPadding={12}
-        className="z-50 w-88 max-w-[calc(100vw-1.5rem)] rounded-xl border border-border bg-card text-card-foreground shadow-lg">
+        className="floating-surface z-50 w-88 max-w-[calc(100vw-1.5rem)] rounded-tile">
         <div className="max-h-[var(--radix-tooltip-content-available-height)] space-y-2 overflow-y-auto p-3.5 text-xs leading-relaxed wrap-anywhere">
           <p className="font-semibold">Why selected</p>
           {fit && <p className="font-medium text-muted-foreground">{fit}</p>}
@@ -111,7 +112,7 @@ function SelectionTooltip({ selection, href, name }: { selection: VendorSelectio
           {source && <p className="text-muted-foreground">{source}</p>}
           {selection.revision_number != null && <p>Selected for spec revision {selection.revision_number}</p>}
         </div>
-        <Tooltip.Arrow className="fill-card" />
+        <Tooltip.Arrow className="fill-glass-raised" />
       </Tooltip.Content>
     </Tooltip.Portal>
   </Tooltip.Root>
@@ -129,7 +130,7 @@ function VendorTable({ projectId, itemId, vendors }: { projectId: number; itemId
     } }),
     vendorColumns.accessor("status", { header: "Status", cell: ({ row, getValue }) => {
       const { id, action, defaultThread } = row.original
-      return action ? <a className="font-semibold text-warning underline underline-offset-4"
+      return action ? <a className="status-badge underline underline-offset-4" data-tone="warning"
         href={itemVendorPath(projectId, itemId, id, defaultThread.id) + "#" + actionAnchor(action)}>{getValue()}</a>
         : <span>{getValue()}</span>
     } }),
@@ -145,7 +146,7 @@ function VendorTable({ projectId, itemId, vendors }: { projectId: number; itemId
 
   return <Tooltip.Provider delayDuration={225}>
     <DataTable label="Vendor outreach" rows={vendors} columns={columns} rowId={(row) => String(row.id)}
-      rowClassName={(row) => row.action ? "bg-warning-soft" : undefined} />
+      rowClassName={(row) => row.action ? "bg-accent" : undefined} />
   </Tooltip.Provider>
 }
 
@@ -230,6 +231,8 @@ export default function ProjectSourcing({ data, item, rfqId, itemVendorId, vendo
       {item && matching && <p className="text-sm"><a className={linkClass} href={projectItemSectionPath(projectId, item.id, "activity")}>
         View vendor matching activity
       </a></p>}
+      {item && <VendorRanking data={data} item={item} refresh={refresh} />}
+      {item && vendors.length > 0 && <h3 className="font-semibold">Correspondence</h3>}
       {item && (vendors.length ? <VendorTable projectId={projectId} itemId={item.id} vendors={vendors} />
         : !noMatches && !matchingBusy && <p className="text-sm text-muted-foreground">No RFQs for this item yet.</p>)}
       {!item && (unassigned.length ? <DataTable label="Unassigned RFQs" rows={unassigned} columns={columns} rowId={(row) => String(row.id)} />

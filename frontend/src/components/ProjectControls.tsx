@@ -2,8 +2,8 @@ import { useState, type ReactNode } from "react"
 import { cn } from "@/lib/utils"
 
 export const panelClass = "surface space-y-4 p-4 sm:p-5"
-export const linkClass = "font-medium text-primary underline underline-offset-3"
-export const selectClass = "h-9 w-full rounded-md border border-input bg-card px-2 text-sm focus-visible:outline-2 focus-visible:outline-ring"
+export const linkClass = "font-medium text-accent-foreground underline underline-offset-3 hover:text-link-hover"
+export const selectClass = "glass-control h-9 w-full min-w-0 rounded-md border px-2 text-sm focus-visible:outline-2 focus-visible:outline-ring"
 
 export function Field({ label, children, className }: { label: string; children: ReactNode; className?: string }) {
   return (

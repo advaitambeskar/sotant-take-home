@@ -15,10 +15,11 @@ export default function ProjectItem({ data, item, view, rfqId, itemVendorId, ven
   return (
     <>
       <PageHeader title={item.name} ancestors={[projectsLink, { href: projectItemsPath(projectId), label: data.project.name }]}
-        description={(item.reference || item.quantity) && <div className="flex flex-wrap gap-x-4 gap-y-1 wrap-anywhere">
-          {item.reference && <span>Reference <strong className="font-medium text-foreground">{item.reference}</strong></span>}
-          {item.quantity && <span>Quantity <strong className="font-medium text-foreground">{item.quantity}</strong></span>}
-        </div>} />
+        facts={[
+          ...(item.closed_at ? [{ label: "Status", value: "Closed · Contract signed" }] : []),
+          ...(item.reference ? [{ label: "Reference", value: item.reference }] : []),
+          ...(item.quantity ? [{ label: "Quantity", value: item.quantity }] : []),
+        ]} />
       <SectionLinks label="Item sections" links={links} active={view} nested={view === "rfqs" && (itemVendorId !== undefined || rfqId > 0)} />
       {view === "spec" && <ItemSpecification data={data} item={item} refresh={refresh} />}
       {view === "rfqs" && <ProjectSourcing data={data} item={item} rfqId={rfqId}

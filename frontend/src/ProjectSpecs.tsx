@@ -5,7 +5,6 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import ProjectSpecUpload from "@/ProjectSpecUpload"
-import { cn } from "@/lib/utils"
 import {
   documentUrl, projectItemPath, projectRoot, requestJson, rfqPath, saveJson, timeLabel,
   type DocumentVersion, type Impact, type Item, type ItemChange, type Requirement, type Revision, type Workspace,
@@ -234,8 +233,7 @@ export function ItemEditor({ projectId, item, refresh }: { projectId: number; it
 
 export function SpecStatus({ revision }: { revision?: Revision }) {
   return (
-    <span className={cn("status-badge",
-      revision?.approved_at ? "bg-success-soft text-success" : revision && "bg-warning-soft text-warning")}>
+    <span className="status-badge" data-tone={revision?.approved_at ? "success" : revision ? "warning" : "neutral"}>
       {revision?.approved_at ? "Approved" : revision ? "Needs approval" : "No spec revision"}
     </span>
   )
